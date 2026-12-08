@@ -8,6 +8,7 @@ DJI WPML .kmz              | DJI Pilot 2 (M350/M300, M30, Mavic 3E/3T/3M, M4E/T)
 QGroundControl .plan       | PX4 and ArduPilot (QGC), Auterion, Skydio X10 via QGC
 Mission Planner .waypoints | ArduPilot (Mission Planner, MAVProxy, APM Planner)
 Litchi .csv                | DJI consumer drones via Litchi (Mini/Air/Mavic/Phantom)
+Google Earth .kmz          | viewing only: flights, every photo position and footprint
 KML / GeoJSON / CSV        | Autel Explorer/Smart Controller, UgCS, Google Earth,
                            | any GIS, Pix4Dcapture & DroneDeploy boundary import
 * DJI Fly support depends on firmware.
@@ -31,6 +32,7 @@ FORMATS = {
     "mp_waypoints": ("Mission Planner (.waypoints)", ".waypoints"),
     "litchi_csv": ("Litchi mission (.csv)", ".csv"),
     "kml": ("KML route + boundary (.kml)", ".kml"),
+    "google_earth": ("Google Earth – flights, photo positions & footprints (.kmz)", ".kmz"),
     "geojson": ("GeoJSON (.geojson)", ".geojson"),
     "csv": ("Waypoint CSV (.csv)", ".csv"),
     "brief": ("Field brief & battery plan (.html)", ".html"),
@@ -77,9 +79,9 @@ def export(mission, fmt, path, to_wgs84, per_flight=True, **kw):
         "dji_kmz": write_dji_kmz, "qgc_plan": write_qgc_plan,
         "mp_waypoints": write_mp_waypoints, "litchi_csv": write_litchi_csv,
         "kml": write_kml, "geojson": write_geojson, "csv": write_csv, "brief": write_brief,
-        "brief_pdf": write_brief_pdf,
+        "brief_pdf": write_brief_pdf, "google_earth": write_google_earth,
     }[fmt]
-    if fmt in ("kml", "geojson", "brief", "brief_pdf"):
+    if fmt in ("kml", "geojson", "brief", "brief_pdf", "google_earth"):
         writer(mission, path, to_wgs84, **kw)
         return [path]
     out = []
@@ -884,6 +886,121 @@ def write_kml(mission, path, to_wgs84, **_):
 """ % (escape(mission_title(mission, path)), "\n".join(parts))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(kml)
+
+
+GE_COLOURS = ["ff00ffff", "ffff8c1e", "ff3cb44b", "ff3030e6", "ffd8b2f0", "ff00a5ff", "ffffff00", "ffb469ff"]
+GE_MAX_FOOTPRINTS = 5000
+
+
+def write_google_earth(mission, path, to_wgs84, max_footprints=GE_MAX_FOOTPRINTS, **_):
+    """Google Earth file (.kmz) to look at the mission: boundary, mission footprint, each flight
+    coloured with its waypoints, every photo position (click one for its details) and the photo
+    footprints. For viewing - fly the drone files (DJI .kmz, .plan, Litchi ...), which take the
+    photos by distance or time and so don't list them."""
+    from .footprints import photo_footprints
+    m = mission
+    T = lambda s_: escape(str(s_))
+    hu = getattr(m.params, "height_unit", "m")
+
+    def ll(x, y):
+        lo, la = to_wgs84(x, y)
+        return "%.8f,%.8f" % (lo, la)
+
+    def ring(r):
+        pts = [ll(x, y) for x, y in r]
+        if pts[0] != pts[-1]:
+            pts.append(pts[0])
+        return " ".join(p + ",0" for p in pts)
+
+    styles = ['<Style id="bnd"><LineStyle><color>ff00a5ff</color><width>2</width></LineStyle>'
+              '<PolyStyle><color>2200a5ff</color></PolyStyle></Style>',
+              '<Style id="cov"><LineStyle><color>ff00ffff</color><width>1.5</width></LineStyle>'
+              '<PolyStyle><fill>0</fill></PolyStyle></Style>',
+              '<Style id="stn"><IconStyle><color>ff0000ff</color><scale>1.1</scale><Icon><href>'
+              'http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle></Style>']
+    for k, c in enumerate(GE_COLOURS):
+        styles.append('<Style id="f%d"><LineStyle><color>%s</color><width>3</width></LineStyle></Style>' % (k, c))
+        styles.append('<Style id="p%d"><IconStyle><color>%s</color><scale>0.45</scale><Icon><href>'
+                      'http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>'
+                      '<LabelStyle><scale>0</scale></LabelStyle></Style>' % (k, c))
+        styles.append('<Style id="w%d"><IconStyle><color>%s</color><scale>0.6</scale><Icon><href>'
+                      'http://maps.google.com/mapfiles/kml/shapes/triangle.png</href></Icon></IconStyle>'
+                      '<LabelStyle><scale>0</scale></LabelStyle></Style>' % (k, c))
+        styles.append('<Style id="fp%d"><LineStyle><color>%s</color><width>1</width></LineStyle>'
+                      '<PolyStyle><color>1a%s</color></PolyStyle></Style>' % (k, c, c[2:]))
+    out = []
+    out.append('<Folder><name>Mission boundary</name><Placemark><name>Boundary</name><styleUrl>#bnd</styleUrl>'
+               '<Polygon><outerBoundaryIs><LinearRing><coordinates>%s</coordinates></LinearRing></outerBoundaryIs>%s'
+               '</Polygon></Placemark></Folder>'
+               % (ring(m.boundary[0]), "".join('<innerBoundaryIs><LinearRing><coordinates>%s</coordinates>'
+                                               '</LinearRing></innerBoundaryIs>' % ring(r) for r in m.boundary[1:])))
+    try:
+        cov = m.coverage
+    except Exception:
+        cov = {"rings": []}
+    if cov.get("rings"):
+        out.append('<Folder><name>Mission footprint (extent of all photos)</name>%s</Folder>' % "".join(
+            '<Placemark><name>Footprint</name><styleUrl>#cov</styleUrl><Polygon><outerBoundaryIs><LinearRing>'
+            '<coordinates>%s</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>' % ring(r)
+            for r in cov["rings"]))
+    fl = []
+    for f in m.flights:
+        k = f.index % len(GE_COLOURS)
+        line = " ".join("%s,%.2f" % (ll(w.x, w.y), w.alt) for w in f.waypoints)
+        wps = "".join('<Placemark><name>%d</name><styleUrl>#w%d</styleUrl><description>Flight %d waypoint %d (%s)'
+                      '&lt;br&gt;Height %s above the launch station&lt;br&gt;Speed %.1f m/s</description>'
+                      '<Point><altitudeMode>relativeToGround</altitudeMode><coordinates>%s,%.2f</coordinates>'
+                      '</Point></Placemark>' % (i, k, f.index + 1, i, T(w.kind), T(units.fmt(w.alt, hu, 1, True)),
+                                                w.speed, ll(w.x, w.y), w.alt)
+                      for i, w in enumerate(f.waypoints))
+        fl.append('<Folder><name>Flight %d – %.1f min, %d photos</name>'
+                  '<Placemark><name>Flight %d route</name><styleUrl>#f%d</styleUrl><LineString>'
+                  '<altitudeMode>relativeToGround</altitudeMode><coordinates>%s</coordinates></LineString></Placemark>'
+                  '<Folder><name>Waypoints</name><visibility>0</visibility>%s</Folder></Folder>'
+                  % (f.index + 1, f.duration_s / 60, f.photos, f.index + 1, k, line,
+                     wps.replace("<Placemark>", "<Placemark><visibility>0</visibility>")))
+    out.append('<Folder><name>Flights</name>%s</Folder>' % "".join(fl))
+    fps = photo_footprints(m)
+    by = {}
+    for p in fps:
+        by.setdefault(p["flight"], []).append(p)
+    ph = []
+    for fno in sorted(by):
+        k = (fno - 1) % len(GE_COLOURS)
+        pts = []
+        for p in by[fno]:
+            lo, la = to_wgs84(p["x"], p["y"])
+            pts.append('<Placemark><name>%d</name><styleUrl>#p%d</styleUrl><description>Photo %d, flight %d'
+                       '&lt;br&gt;%.7f, %.7f&lt;br&gt;%s above ground, GSD %.2f cm&lt;br&gt;Footprint %.0f x %.0f m'
+                       '</description><Point><coordinates>%.8f,%.8f,0</coordinates></Point></Placemark>'
+                       % (p["n"], k, p["n"], fno, la, lo, T(units.fmt(p["agl_m"], hu, 0, True)), p["gsd_cm"],
+                          p["across_m"], p["along_m"], lo, la))
+        ph.append('<Folder><name>Flight %d – %d photos</name>%s</Folder>' % (fno, len(by[fno]), "".join(pts)))
+    trig = {"distance": "every %.1f m" % m.trigger_m, "timed": "camera timed shot",
+            "stop": "stop & shoot"}.get(m.params.photo_trigger, "")
+    out.append('<Folder><name>Photo positions (%d, %s)</name><description>Where the camera takes each photo '
+               'as planned. The drone files trigger the camera by distance or time, so they do not list these.'
+               '</description>%s</Folder>' % (len(fps), T(trig), "".join(ph)))
+    if fps and len(fps) <= max_footprints:
+        fpx = "".join('<Placemark><name>%d</name><visibility>0</visibility><styleUrl>#fp%d</styleUrl><Polygon>'
+                      '<outerBoundaryIs><LinearRing><coordinates>%s</coordinates></LinearRing></outerBoundaryIs>'
+                      '</Polygon></Placemark>' % (p["n"], (p["flight"] - 1) % len(GE_COLOURS), ring(p["ring"]))
+                      for p in fps)
+        out.append('<Folder><name>Photo footprints (tick to show)</name><visibility>0</visibility>%s</Folder>' % fpx)
+    elif fps:
+        out.append('<Folder><name>Photo footprints not included (%d photos, limit %d)</name></Folder>'
+                   % (len(fps), max_footprints))
+    st = [(m.label(s_), s_) for s_ in m.stations]
+    if tuple(m.landing) not in [tuple(s_) for s_ in m.stations]:
+        st.append(("Landing", m.landing))
+    out.append('<Folder><name>Launch stations</name>%s</Folder>' % "".join(
+        '<Placemark><name>%s</name><styleUrl>#stn</styleUrl><Point><coordinates>%s,0</coordinates></Point></Placemark>'
+        % (T(n_), ll(*s_)) for n_, s_ in st))
+    kml = ('<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
+           '<name>%s</name><open>1</open>%s%s</Document></kml>\n'
+           % (T(mission_title(m, path)), "".join(styles), "".join(out)))
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("doc.kml", kml)
 
 
 def write_geojson(mission, path, to_wgs84, **_):

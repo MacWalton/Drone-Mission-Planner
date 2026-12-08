@@ -1,13 +1,13 @@
-# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.13)
+# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.14)
 
 Plan drone mapping missions from a drawn polygon/line or an imported GIS/CAD file, tune them for wind,
 temperature, altitude and payload, plan the battery changes for big jobs and long linear features, and send
 the flights to the aircraft. One shared planning engine
 (`dronemapper_core`) drives both GIS front-ends, so both give identical missions.
 
-**Download v1.13.0:** [QGIS plugin](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.13.0/drone_mission_planner_qgis.zip) ·
-[ArcGIS Pro toolbox](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.13.0/DroneMissionPlanner_ArcGISPro.zip) ·
-[release notes](https://github.com/MacWalton/Drone-Mission-Planner/releases/tag/v1.13.0) · older versions on the
+**Download v1.14.0:** [QGIS plugin](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.14.0/drone_mission_planner_qgis.zip) ·
+[ArcGIS Pro toolbox](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.14.0/DroneMissionPlanner_ArcGISPro.zip) ·
+[release notes](https://github.com/MacWalton/Drone-Mission-Planner/releases/tag/v1.14.0) · older versions on the
 [Releases](https://github.com/MacWalton/Drone-Mission-Planner/releases) page. You can also build the zips yourself
 (see *Development*).
 
@@ -19,6 +19,18 @@ the flights to the aircraft. One shared planning engine
 Live MAVLink upload needs **pymavlink** (optional):
 - QGIS: open the *OSGeo4W Shell* → `python -m pip install pymavlink`, restart QGIS.
 - ArcGIS Pro: *Package Manager* → clone the default environment → add `pymavlink` (or `python -m pip install pymavlink` in the clone's Python Command Prompt).
+
+## What's new in v1.14
+
+- **Google Earth export with photo positions.** The new *Google Earth – flights, photo positions & footprints
+  (.kmz)* format shows:
+  - the boundary and mission footprint;
+  - each flight in its own colour, with its waypoints;
+  - **every planned photo position** (click one for its flight, number, coordinates, height above ground and GSD);
+  - the photo footprints (tick the folder to show them).
+
+  The drone files (DJI `.kmz`, `.plan`, Litchi …) only list waypoints, because the camera is triggered by
+  distance or time. That's why opening a DJI `.kmz` in Google Earth shows the route but no photos.
 
 ## What's new in v1.13
 
@@ -543,7 +555,8 @@ interactive use; Esri basemaps: per your ArcGIS licence).
 | **DJI Mini 5 Pro** (no SDK yet) – **DJI Fly** waypoints | DJI WPML `.kmz` written into a DJI Fly route file | *Upload ▸ Replace a mission file made in DJI Fly* (see *DJI Mini Pro series*) |
 | **DJI consumer** – Mini 3 Pro, Mini 4 Pro, Air, Mavic, Phantom via **Litchi** | Litchi `.csv` | Import at *flylitchi.com/hub* (syncs to the app). Split automatically at 99 waypoints |
 | **Autel** EVO II / Explorer / Smart Controller | `.kml` | Copy to the controller and import |
-| UgCS, Pix4Dcapture, DroneDeploy, Google Earth, any GIS | `.kml`, `.geojson`, `.csv` | Import |
+| **Google Earth** (checking the plan) | Google Earth `.kmz` – flights, photo positions & footprints | Open in Google Earth (Pro, web or mobile) |
+| UgCS, Pix4Dcapture, DroneDeploy, any GIS | `.kml`, `.geojson`, `.csv` | Import |
 
 Files are written **one per flight/battery** by default.
 
@@ -574,7 +587,7 @@ dronemapper_core/
   logistics.py       field schedule: battery sets, chargers, charge/swap/drive times
   dem.py             DEM download (Copernicus GLO-30, AWS Terrain Tiles), PNG decoder, fast sampler
   terrain.py         terrain clearance / height-limit checks, GSD over terrain, route profile
-  exporters.py       DJI WPML, QGC .plan, Mission Planner, Litchi, KML, GeoJSON, CSV, field brief (HTML);
+  exporters.py       DJI WPML, QGC .plan, Mission Planner, Litchi, KML, Google Earth, GeoJSON, CSV, field brief (HTML);
                      writes routes into DJI Fly / Pilot 2 files; DJI WPML structure check
   editing.py         edit a planned mission: waypoint rows, re-estimates, warnings, reset, plan id
   airspace.py        airspace: OpenAir / GeoJSON / ED-269 / layers, FAA & openAIP download, 3-D mission check
@@ -653,6 +666,9 @@ dronemapper_core/
   edited mission; driven through the QGIS editor (review before export, map edits of the Waypoints layer, Live
   update paused, re-plan confirmation) and the ArcGIS edited-waypoints round trip (plan mismatch refused).
   **Not yet loaded on a real DJI RC 2 / DJI Fly** – try a short 2–3 waypoint route first.
+- v1.14: Google Earth export – one photo position and footprint per planned photo (distance, timed and stop &
+  shoot), positions identical to the planner's, footprints left out above the limit, edited missions exported as
+  edited; XML parsed and plotted to check the layout.
 - Still to be confirmed in the field: the live airspace download (FAA / openAIP with your key) and
   flying an exported mission on the aircraft.
 - Not yet flown on real aircraft: run a short test mission (or ArduPilot SITL) before production work.
@@ -667,7 +683,7 @@ tools/build.py             copies the engine into both plugins and writes dist/*
 tests/                     test scripts, a headless QGIS iface, an arcpy stand-in, sample DEM/CAD data
 docs/examples/             example mission reports (PDF) and field briefs (HTML)
 docs/screenshots/          README images (tools/make_*_screenshots.py)
-docs/releases/             release notes (v1.7.0 – v1.13.0)
+docs/releases/             release notes (v1.7.0 – v1.14.0)
 ```
 
 ```
