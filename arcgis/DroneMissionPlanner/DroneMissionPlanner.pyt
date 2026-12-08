@@ -28,7 +28,7 @@ import sys
 import arcpy
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-TOOLBOX_VERSION = "1.12.1"
+TOOLBOX_VERSION = "1.13.0"
 
 
 def _load_core():
@@ -500,6 +500,32 @@ def _read_obstacles(p, work_sr, near_pts, pad_m):
     return out
 
 
+def _read_edited_waypoints(fc, work_sr):
+    """Rows for core.editing.apply_edits from an edited _waypoints layer, and the plan ids it carries."""
+    names = {f.name.lower(): f.name for f in arcpy.ListFields(fc)}
+    want = ["flight", "seq", "wp", "kind", "alt_m", "speed_ms", "photo_m", "plan_id"]
+    if "flight" not in names or "seq" not in names:
+        raise arcpy.ExecuteError("'Edited waypoints' needs the flight and seq fields of a _waypoints output.")
+    cols = [names[c] for c in want if c in names]
+    sr = _input_sr(fc)
+    rows, ids = [], set()
+    with arcpy.da.SearchCursor(fc, ["SHAPE@"] + cols) as cur:
+        for rec in cur:
+            g = rec[0]
+            if g is None:
+                continue
+            q = _project(arcpy.PointGeometry(g.firstPoint, sr), work_sr).firstPoint
+            v = dict(zip([c.lower() for c in cols], rec[1:]))
+            if v.get("plan_id"):
+                ids.add(v["plan_id"])
+            rows.append({"flight": v.get("flight"), "seq": v.get("seq"), "wp": v.get("wp"), "kind": v.get("kind"),
+                         "x": q.X, "y": q.Y, "alt": v.get("alt_m"), "speed": v.get("speed_ms"),
+                         "photo_m": v.get("photo_m")})
+    if not rows:
+        raise arcpy.ExecuteError("'Edited waypoints' has no points.")
+    return rows, ids
+
+
 def _new_fc(gdb, name, shape, sr, fields):
     name = arcpy.ValidateTableName(name, gdb)
     path = os.path.join(gdb, name)
@@ -849,6 +875,11 @@ class _MissionTool(object):
                       value=False, category=cat),
                _param("out_name", "Output name prefix", "GPString",
                       value="route_mission" if r else "area_mission", category=cat)]
+        ew = _param("edited_waypoints", "Edited waypoints - the _waypoints output of an earlier run with the "
+                    "same settings, changed in ArcGIS Pro (blank = use the plan as is)", "GPFeatureLayer",
+                    "Optional", category="Review & edit before export")
+        ew.filter.list = ["Point"]
+        ps.append(ew)
         cat = "Export & upload"
         fm = _param("formats", "Export formats", "GPString", "Optional", category=cat,
                     values=[v[0] for v in exporters.FORMATS.values()], multi=True)
@@ -1101,6 +1132,28 @@ class _MissionTool(object):
                                         obstacles=obstacles)
         except ValueError as e:
             raise arcpy.ExecuteError(str(e))
+        plan_id = core.editing.plan_fingerprint(mission)
+        edited = p["edited_waypoints"].valueAsText if p["edited_waypoints"].value is not None else None
+        if edited:
+            rows, ids = _read_edited_waypoints(edited, work_sr)
+            if "EDITED" in ids:
+                raise arcpy.ExecuteError("'Edited waypoints' is the result of an edited run. Edit the "
+                                         "original _waypoints output of the plan (no _edited in its name) instead.")
+            if ids and plan_id not in ids:
+                raise arcpy.ExecuteError("These waypoints belong to a different plan - a setting or input has "
+                                         "changed since they were made. Run with the same settings, or clear "
+                                         "'Edited waypoints' to use the new plan.")
+            try:
+                res = core.editing.apply_edits(mission, rows)
+            except ValueError as e:
+                raise arcpy.ExecuteError(str(e))
+            if res.changed:
+                for c in res.changes:
+                    _msg("Edited: %s" % c)
+            else:
+                _msg("Edited waypoints: no changes found - exporting the plan as is.")
+            for w in res.warnings:
+                _warn(w)
         if (dem is not None or mission.obstacles) and _val(p, "tcheck", True):
             limit = (_hm(p, "min_agl") - 0.5) if _hm(p, "min_agl") else _hm(p, "tclear", 30)
             core.terrain.analyse(mission, dem, limit, _hm(p, "tagl", 120))
@@ -1134,13 +1187,21 @@ class _MissionTool(object):
         prefix = p["out_name"].valueAsText or "mission"
         if prefix in ("area_mission", "route_mission"):        # default prefix -> follow the name
             prefix = core.safe_filename(mission.params.mission_name, prefix)
+        if mission.edits:
+            prefix += "_edited"                    # keep the plan's outputs (and the edited input) as they are
         out = self._write_outputs(mission, gdb, prefix, work_sr,
                                   float(_val(p, "kp_interval", 0)) if self.route else 0,
-                                  bool(_val(p, "individual_footprints", False)))
+                                  bool(_val(p, "individual_footprints", False)),
+                                  plan_id="EDITED" if mission.edits else plan_id)
         out.update(self._write_terrain(mission, gdb, prefix, work_sr))
         out.update(self._write_airspace(mission, gdb, prefix))
         for key, path in out.items():
             p[key].value = path
+        if not edited:
+            _msg("To change the mission before writing files: edit %s in ArcGIS Pro (move points; change "
+                 "alt_m, speed_ms or photo_m; delete points; new points need flight and seq), save the edits and "
+                 "run this tool again with the same settings and that layer as 'Edited waypoints'."
+                 % os.path.basename(out["out_waypoints"]))
 
         # ---- exports / upload
         to84 = _to_wgs84_fn(work_sr)
@@ -1163,7 +1224,10 @@ class _MissionTool(object):
                     kw["background"] = _brief_basemap(p["brief_basemap"].valueAsText, work_sr)
                 if k == "dji_kmz" and p["dji_template"].value is not None:
                     kw["template"] = p["dji_template"].valueAsText
-                fw = exporters.export(mission, k, path, to84, per_flight=True, **kw)
+                try:
+                    fw = exporters.export(mission, k, path, to84, per_flight=True, **kw)
+                except exporters.DJIExportError as e:
+                    raise arcpy.ExecuteError(str(e))
                 files += fw
                 for f in fw:
                     _msg("Exported %s" % f)
@@ -1186,7 +1250,7 @@ class _MissionTool(object):
         return
 
     @staticmethod
-    def _write_outputs(m, gdb, prefix, sr, kp_interval=0, individual=False):
+    def _write_outputs(m, gdb, prefix, sr, kp_interval=0, individual=False, plan_id=""):
         out = {}
         A = arcpy.Array
         Pt = arcpy.Point
@@ -1235,13 +1299,13 @@ class _MissionTool(object):
 
         path = _new_fc(gdb, prefix + "_waypoints", "POINT", sr,
                        [("flight", "LONG"), ("seq", "LONG"), ("kind", "TEXT"), ("alt_m", "DOUBLE"),
-                        ("speed_ms", "DOUBLE"), ("photo_m", "DOUBLE")])
+                        ("speed_ms", "DOUBLE"), ("photo_m", "DOUBLE"), ("wp", "LONG"), ("plan_id", "TEXT")])
         with arcpy.da.InsertCursor(path, ["SHAPE@XY", "flight", "seq", "kind", "alt_m", "speed_ms",
-                                          "photo_m"]) as cur:
+                                          "photo_m", "wp", "plan_id"]) as cur:
             for f in m.flights:
                 for i, w in enumerate(f.waypoints):
                     cur.insertRow([(w.x, w.y), f.index + 1, i, w.kind, round(w.alt, 1),
-                                   round(w.speed, 1), round(w.photo_dist, 1)])
+                                   round(w.speed, 1), round(w.photo_dist, 1), i, plan_id])
         out["out_waypoints"] = path
 
         fps = m.photo_footprints() if individual else None

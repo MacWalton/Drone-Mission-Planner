@@ -213,25 +213,30 @@ def copy_to_device(files, dest_dir):
 
 
 def replace_dji_mission(src_kmz, target_kmz, log=print):
-    """Overwrite a mission file made by DJI Fly / Pilot 2 with our KMZ, after
-    copying the aircraft/payload codes from that file into ours (DJI Fly only
-    loads routes made for its aircraft). The original is kept as .bak."""
+    """Overwrite a mission file made by DJI Fly / Pilot 2 with the route in src_kmz.
+    When the target holds a waypoint route, the route is written INTO the target's own layout
+    (its aircraft codes, settings and elements are kept) - DJI Fly loads only files that look like
+    its own. Otherwise only the aircraft codes are copied across. The original is kept as .bak."""
     import re
     import zipfile
-    from .exporters import read_dji_template
-    codes = read_dji_template(target_kmz)
+    from . import exporters
+    codes = exporters.read_dji_template(target_kmz)
     tmp = target_kmz + ".dmp_tmp"
-    with zipfile.ZipFile(src_kmz) as zi, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zo:
-        for n in zi.namelist():
-            data = zi.read(n)
-            if n.endswith((".kml", ".wpml")):
-                t = data.decode("utf-8")
-                for tag, val in (("droneEnumValue", codes["drone"]), ("droneSubEnumValue", codes["sub"]),
-                                 ("payloadEnumValue", codes["payload"])):
-                    if val is not None:
-                        t = re.sub(r"<wpml:%s>[^<]*</wpml:%s>" % (tag, tag), "<wpml:%s>%s</wpml:%s>" % (tag, val, tag), t)
-                data = t.encode("utf-8")
-            zo.writestr(n, data)
+    if exporters._template_routes(target_kmz):
+        exporters._write_into_template(tmp, target_kmz, exporters.route_spec_from_kmz(src_kmz))
+    else:
+        with zipfile.ZipFile(src_kmz) as zi, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zo:
+            for n in zi.namelist():
+                data = zi.read(n)
+                if n.endswith((".kml", ".wpml")):
+                    t = data.decode("utf-8")
+                    for tag, val in (("droneEnumValue", codes["drone"]), ("droneSubEnumValue", codes["sub"]),
+                                     ("payloadEnumValue", codes["payload"])):
+                        if val is not None:
+                            t = re.sub(r"<wpml:%s>[^<]*</wpml:%s>" % (tag, tag),
+                                       "<wpml:%s>%s</wpml:%s>" % (tag, val, tag), t)
+                    data = t.encode("utf-8")
+                zo.writestr(n, data)
     bak = target_kmz + ".bak"
     if not os.path.exists(bak):
         shutil.copy2(target_kmz, bak)

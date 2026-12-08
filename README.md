@@ -118,8 +118,41 @@ by `tools/make_report_screenshots.py` (needs pyproj and Playwright).
    footprint), launch stations (red dots), chainage
    markers. The report
    gives GSD, spacing, photo count, time and battery use per flight, plus the field schedule.
-10. **Export / upload** (see below), including a printable **field brief** with mission maps drawn over a
+10. **Review & edit** – change the planned flights before any file is written (see *Editing the mission
+    before export*).
+11. **Export / upload** (see below), including a printable **field brief** with mission maps drawn over a
     **basemap** (see *Field-brief basemap*).
+
+## Editing the mission before export
+
+The plan is a starting point: you can change it before the files for the drone are written.
+
+**QGIS** – click **Edit mission…** under the report, or just click *Export…* / *Upload to drone…*: with
+*Review & edit the mission before writing files* ticked (the default) the editor opens first and the files are
+written from what you apply.
+
+- Pick a flight and edit its waypoints in the table: position (X/Y in the planning CRS), height above the launch
+  station, speed and photo spacing. New waypoints are shaded.
+- **Insert after**, **Delete**, **Move up/down**, **Pick position on map** (click the new spot).
+- **Change several waypoints at once**: raise/lower survey heights, set the survey speed or the photo spacing, for
+  this flight or all flights. **Don't fly this flight** drops a whole flight.
+- The edited route is drawn on the map in magenta; flight time, battery use and photos are re-estimated as you
+  go, with warnings (over a battery, above the aircraft's maximum speed, above 120 m, very low points).
+- You can also edit the **Waypoints** layer with the normal QGIS editing tools (move points, change `alt_m`,
+  `speed_ms`, `photo_m`, delete points; new points need `flight` and `seq`). Save the layer – the editor picks the
+  changes up next time it opens.
+- **Apply** updates the layers, report, terrain/obstacle/airspace/daylight checks and field schedule. The
+  report and field brief list what was changed. **Reset to plan** goes back to the planned flights.
+- Take-off and landing stay where they are: move the launch station and plan again to change them.
+- While the mission is edited, *Live update* is paused so a parameter change doesn't throw your edits away;
+  *Plan mission* asks before replacing them.
+
+**ArcGIS Pro** – every run writes `<name>_waypoints`. Edit it in ArcGIS Pro (move points; change `alt_m`,
+`speed_ms`, `photo_m`; delete points; add points with `flight` and `seq`), save the edits, then run the tool
+again **with the same settings** and that layer as **Review & edit before export ▸ Edited waypoints**, plus the
+export formats. The outputs and files of the edited run end in `_edited`. The layer remembers which plan it
+came from (`plan_id`), so edits are never applied to a different plan: if a setting or input changed, the tool
+says so.
 
 ## Airspace check (aeronautical chart data)
 
@@ -319,7 +352,8 @@ The *Create Area/Route Mapping Mission* tools have the same options in parameter
 accepts several points (first = S1, others = launch stations), *Launch stations & range*, *Battery changes &
 field schedule* and (route) *Linear feature & corridor*. Multi-feature line inputs are chained automatically.
 Extra outputs: `_site` (stations with S-labels and flight counts), `_chainage` and a `_schedule` table.
-To move auto-placed stations, edit `_site` and feed it back as the take-off input.
+To move auto-placed stations, edit `_site` and feed it back as the take-off input. To change waypoints, edit
+`_waypoints` and feed it back as *Edited waypoints* (see *Editing the mission before export*).
 
 ## Flight-time optimisation
 
@@ -428,21 +462,32 @@ Pixel counts are the 12 MP mode (2 s minimum interval); 48/50 MP mode needs ≥5
 the camera's *image width/height* and *min interval* if you shoot full resolution.
 
 **Photo trigger** (Flight parameters):
-- *Every N m* – distance trigger (autopilots, Pilot 2, Litchi). Default for most aircraft.
+- *Every N m* – distance trigger (autopilots, Pilot 2, Litchi). Default for most aircraft. **Not for DJI Fly**:
+  DJI Fly doesn't take distance-interval photos from a route file, so the DJI export refuses it for the
+  Mini 5 Pro rather than writing a route that flies without taking photos.
 - *Camera timed shot* – DJI Fly can't fire by distance. The speed is set so the camera's timed interval gives
   the forward overlap; start *Timed shot* on the camera before starting the route. Default for the Mini 5 Pro.
 - *Stop & shoot* – a waypoint at every photo with a hover (default 1 s) and *take photo*. Sharpest images and
   works in any app, but slower: the hover, deceleration and re-acceleration are included in flight time and
   battery splitting, and Litchi files split every 99 waypoints.
 
-**Getting a route into DJI Fly** (Mini 4 Pro / Mini 5 Pro): DJI Fly has no import button, so –
-1. In DJI Fly on the aircraft's controller, create and save any small waypoint route.
-2. Connect the controller (RC 2 / RC-N3 phone) by USB. The route is a `.kmz` in
-   `Android/data/dji.go.v5/files/waypoint/<ID>/<ID>.kmz` (iPhone: *Files ▸ DJI Fly ▸ wayline_mission*).
-3. Export from the planner as **DJI WPML** – when asked, pick that DJI Fly `.kmz` as the template (the
-   aircraft/payload codes are copied from it, so DJI Fly accepts the file). Then *Upload to drone ▸ Replace a
-   mission file made in DJI Fly / Pilot 2* and choose the same file. The original is kept as `.bak`.
+**Getting a route into DJI Fly** (Mini 4 Pro / Mini 5 Pro, DJI RC 2 or RC-N3 + phone): DJI Fly has no import
+button, so the route is written **into one of DJI Fly's own route files** –
+1. In DJI Fly on the aircraft's controller, create and save any small waypoint route (2 points is enough), then
+   close DJI Fly.
+2. Connect the controller (RC 2 / RC-N3 phone) by USB in file-transfer mode. The route is a `.kmz` in
+   `Android/data/dji.go.v5/files/waypoint/<ID>/<ID>.kmz` (iPhone: *Files ▸ DJI Fly ▸ wayline_mission*) – take the
+   newest folder.
+3. QGIS: *Upload to drone ▸ Replace a mission file made in DJI Fly / Pilot 2* and choose that `.kmz` (on the
+   controller, or a copy). ArcGIS Pro: export **DJI WPML** with that `.kmz` as the *DJI template*, then *Upload
+   Mission to Drone ▸ Replace…* with the controller's file. The planner keeps everything DJI Fly wrote (aircraft
+   codes, settings, the way it lays out a waypoint) and swaps in your waypoints, heights, speeds and photo
+   actions. The file keeps its name; the original is kept as `.bak`.
 4. Restart DJI Fly, open the route, and **check every waypoint, height and the end action before flying**.
+   (DJI Fly may still show the old route's distance/time in its list until it recalculates.)
+
+Without a DJI Fly file the export stops with an explanation – it never writes a route with a blank aircraft code
+(DJI Fly and Pilot 2 refuse those).
 
 This replace-the-file method is a community workaround, not supported by DJI; behaviour can change with DJI Fly
 updates. Waypoint flight and its limits (e.g. maximum points per route) vary by region and firmware.
@@ -470,7 +515,7 @@ interactive use; Esri basemaps: per your ArcGIS licence).
 | **ArduPilot** (Mission Planner, QGC) | `.waypoints`, `.plan` | **Live upload** over USB, telemetry radio, Wi-Fi/UDP or TCP (SITL) |
 | **PX4** (QGroundControl, Auterion) | `.plan` | **Live upload** (same as above) |
 | **DJI Enterprise** – M350/M300, M30, Mavic 3E/3T/3M, M4E/T (Pilot 2) | DJI WPML `.kmz` | Copy to the controller/SD/USB, then *Pilot 2 ▸ Flight Route ▸ Import*; or upload to *FlightHub 2 ▸ Route Library* |
-| **DJI Mini 5 Pro** (no SDK yet) – **DJI Fly** waypoints | DJI WPML `.kmz` | *Upload ▸ Replace a mission file made in DJI Fly* (see below) |
+| **DJI Mini 5 Pro** (no SDK yet) – **DJI Fly** waypoints | DJI WPML `.kmz` written into a DJI Fly route file | *Upload ▸ Replace a mission file made in DJI Fly* (see *DJI Mini Pro series*) |
 | **DJI consumer** – Mini 3 Pro, Mini 4 Pro, Air, Mavic, Phantom via **Litchi** | Litchi `.csv` | Import at *flylitchi.com/hub* (syncs to the app). Split automatically at 99 waypoints |
 | **Autel** EVO II / Explorer / Smart Controller | `.kml` | Copy to the controller and import |
 | UgCS, Pix4Dcapture, DroneDeploy, Google Earth, any GIS | `.kml`, `.geojson`, `.csv` | Import |
@@ -572,6 +617,15 @@ dronemapper_core/
 - v1.12: footprint extent matches the union of all photo footprints (area and outline checked for rectangular,
   L-shaped, angled and route missions); individual footprints only when ticked; automatic airspace picks FAA in
   the USA and openAIP elsewhere, re-uses the download and reports 'not checked' when unavailable.
+- v1.13: DJI WPML checked against DJI's published element rules for every DJI profile and photo mode
+  (template.kml uses `wpml:height` with the per-waypoint `useGlobal…` flags and gimbal angle, photo actions and
+  aircraft codes in both files, `payloadParam/imageFormat`); routes written into DJI Fly / Pilot 2 files keep the
+  app's own elements, namespace version and lens setting; Mini 5 Pro / Matrice 400 without a template and
+  distance photos for DJI Fly are refused. Mission editing: a no-change round trip changes nothing; height,
+  move, insert, delete, reorder, dropped flights and reset verified, and every export format written from the
+  edited mission; driven through the QGIS editor (review before export, map edits of the Waypoints layer, Live
+  update paused, re-plan confirmation) and the ArcGIS edited-waypoints round trip (plan mismatch refused).
+  **Not yet loaded on a real DJI RC 2 / DJI Fly** – try a short 2–3 waypoint route first.
 - Still to be confirmed in the field: the live airspace download (FAA / openAIP with your key) and
   flying an exported mission on the aircraft.
 - Not yet flown on real aircraft: run a short test mission (or ArduPilot SITL) before production work.

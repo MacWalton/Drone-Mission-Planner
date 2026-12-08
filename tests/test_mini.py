@@ -21,6 +21,13 @@ d = get_drone("DJI Mini 5 Pro")
 for mode in ("timed", "stop", "distance"):
     m = plan_mission(MissionParams(height_m=60, photo_trigger=mode), d, Conditions(), blk, (x0 - 20, y0 - 20))
     f = os.path.join(out, "m5_%s.kmz" % mode)
+    if mode == "distance":                 # DJI Fly can't shoot by distance from a file -> refused
+        try:
+            exporters.write_dji_kmz(m, f, to84, 0, template=tpl)
+            raise AssertionError("distance trigger must be refused for DJI Fly")
+        except exporters.DJIExportError:
+            print("  distance refused for DJI Fly (no photos would be taken)")
+            continue
     exporters.write_dji_kmz(m, f, to84, 0, template=tpl)
     z = zipfile.ZipFile(f); tk = z.read("wpmz/template.kml").decode(); md.parseString(tk); md.parseString(z.read("wpmz/waylines.wpml"))
     enum = re.findall(r"<wpml:(droneEnumValue|droneSubEnumValue|payloadEnumValue)>(\d+)<", tk)

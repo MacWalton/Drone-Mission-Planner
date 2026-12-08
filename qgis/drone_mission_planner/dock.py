@@ -69,6 +69,8 @@ class MissionDock(QDockWidget):
         self.canvas = iface.mapCanvas()
         self.mission = None
         self.work_crs = None
+        self._dem_fn = None                 # DEM sampler used for the current plan (re-used after edits)
+        self._editor = None
         self._prev_tool = None
         self._replan_timer = QTimer(self)
         self._replan_timer.setSingleShot(True)
@@ -586,6 +588,19 @@ class MissionDock(QDockWidget):
         self.profile.setVisible(False)
         lay.addWidget(self.profile)
 
+        # ---- Edit the planned mission
+        row = QHBoxLayout()
+        self.edit_btn = QPushButton("Edit mission…")
+        self.edit_btn.setToolTip("Review and change the planned flights before writing any files: move, add or "
+                                 "delete waypoints, change heights, speeds and photo spacing, or drop a flight. "
+                                 "Edits you make to the 'Waypoints' layer on the map are picked up too.")
+        self.edit_btn.clicked.connect(lambda: self.open_editor())
+        row.addWidget(self.edit_btn)
+        lay.addLayout(row)
+        self.edit_lbl = QLabel("")
+        self.edit_lbl.setWordWrap(True)
+        lay.addWidget(self.edit_lbl)
+
         # ---- 7. Export / upload
         g = QGroupBox("7  Export && upload")
         f = QFormLayout(g)
@@ -598,6 +613,12 @@ class MissionDock(QDockWidget):
         self.per_flight = QCheckBox("One file per flight/battery")
         self.per_flight.setChecked(True)
         f.addRow(self.per_flight)
+        self.review_cb = QCheckBox("Review && edit the mission before writing files")
+        self.review_cb.setChecked(QSettings().value("dmp/review_before_export", True, type=bool))
+        self.review_cb.toggled.connect(lambda v: QSettings().setValue("dmp/review_before_export", bool(v)))
+        self.review_cb.setToolTip("Opens the mission editor first, so you can check and change the flights; "
+                                  "the files are written from what you apply there.")
+        f.addRow(self.review_cb)
         self.brief_bg = QComboBox()
         for label, key in (("Current map – visible layers (OpenStreetMap if none)", "canvas"),
                            ("OpenStreetMap", "osm"), ("Esri World Imagery", "esri_imagery"),
@@ -999,8 +1020,16 @@ class MissionDock(QDockWidget):
         return lyr is not None and lyr.featureCount() > 0
 
     def _param_changed(self, *_):
+        if self._has_edits():
+            self.edit_lbl.setText("<b>Mission edited</b> – Live update is paused so your edits are kept. "
+                                  "Click <i>Plan mission</i> to plan again with the new settings "
+                                  "(this discards the edits).")
+            return
         if self.auto_cb.isChecked() and (self.mission is not None or self._has_input()):
             self._replan_timer.start()
+
+    def _has_edits(self):
+        return self.mission is not None and bool(self.mission.edits)
 
     def msg(self, text, level=None, dur=6):
         lvl = level if level is not None else Qgis.MessageLevel.Info if hasattr(Qgis, "MessageLevel") else Qgis.Info
@@ -1549,6 +1578,16 @@ class MissionDock(QDockWidget):
             min_sun_deg=self.min_sun.value())
 
     def plan(self, quiet=False):
+        if self._has_edits():
+            if quiet:
+                return
+            if QMessageBox.question(self, "Plan mission",
+                                    "The mission has been edited (%d change(s)). Planning again replaces the "
+                                    "edited flights with a new plan.\n\nPlan again?" % len(self.mission.edits)
+                                    ) != QMessageBox.StandardButton.Yes:
+                return
+        if self._editor is not None:
+            self._editor.close()
         blyr = L.find(L.CENTRELINE if self.is_route else L.BOUNDARY)
         if blyr is None or blyr.featureCount() == 0:
             if not quiet:
@@ -1590,40 +1629,10 @@ class MissionDock(QDockWidget):
                                   ground_elevation=dem,
                                   stations=self._site_points("station", work),
                                   logistics=self.logistics(), obstacles=obstacles)
-            if (dem is not None or obstacles) and self.tcheck.isChecked():
-                limit = self._m(self.tclear)
-                if self._m(self.min_agl):                   # the minimum height is the clearance target
-                    limit = self._m(self.min_agl) - 0.5
-                core.terrain.analyse(m, dem, limit, self._m(self.tagl))
-            core.daylight.analyse(m, self._to84_for(work), self.min_sun.value())
-            if self.asp_src.currentData() == "auto":
-                to84w = self._to84_for(work)
-                ll = [to84w(w.x, w.y) for f in m.flights for w in f.waypoints[::5]] + [to84w(*q) for q in m.stations]
-                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-                try:
-                    before = id(self._auto_asp.airspaces)
-                    asp, srcs = self._auto_asp.get(ll, self.asp_key.text().strip())
-                finally:
-                    QApplication.restoreOverrideCursor()
-                self._airspaces, self._asp_sources = asp, srcs
-                if id(self._auto_asp.airspaces) != before:
-                    L.airspace_layer(asp)
-                if not asp:
-                    self.asp_lbl.setText(self._auto_asp.status)
-                    m.warnings.append("AIRSPACE: not checked - " + self._auto_asp.status)
-            if self._airspaces:
-                back = L.transform(WGS84, work)
-
-                def from84(lon, lat):
-                    q = back.transform(QgsPointXY(lon, lat))
-                    return q.x(), q.y()
-                core.airspace.check(m, self._airspaces, self._to84_for(work), from84, self.asp_near.value(),
-                                    sources=self._asp_sources)
-                self.asp_lbl.setText("%d airspace(s) from %s - %s" % (
-                    len([a for a in self._airspaces if a.category != "ignore"]), ", ".join(self._asp_sources),
-                    m.airspace.summary))
+            self._run_checks(m, work, dem, quiet)
             self.payload_tbl.set_limit(m.drone.max_payload_kg)
-            self.mission, self.work_crs = m, work
+            self.mission, self.work_crs, self._dem_fn = m, work, dem
+            self.edit_lbl.setText("")
             self._draw_result(m, work)
             self.report.setPlainText(m.report())
             self.profile.set_rows(m.profile if m.profile else [], self._m(self.tclear), self._unit)
@@ -1633,6 +1642,7 @@ class MissionDock(QDockWidget):
         except Exception as e:
             # never leave a stale mission around to be exported or uploaded
             self.mission = None
+            self.edit_lbl.setText("")
             if self.work_crs is not None:
                 for lyr in L.output_layers(self.work_crs).values():
                     L.clear(lyr)
@@ -1646,6 +1656,41 @@ class MissionDock(QDockWidget):
                 self._warn(str(e))
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _run_checks(self, m, work, dem, quiet=False):
+        """Terrain / obstacle, daylight and airspace checks (after planning and after edits)."""
+        if (dem is not None or m.obstacles) and self.tcheck.isChecked():
+            limit = self._m(self.tclear)
+            if self._m(self.min_agl):                   # the minimum height is the clearance target
+                limit = self._m(self.min_agl) - 0.5
+            core.terrain.analyse(m, dem, limit, self._m(self.tagl))
+        core.daylight.analyse(m, self._to84_for(work), self.min_sun.value())
+        if self.asp_src.currentData() == "auto":
+            to84w = self._to84_for(work)
+            ll = [to84w(w.x, w.y) for f in m.flights for w in f.waypoints[::5]] + [to84w(*q) for q in m.stations]
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                before = id(self._auto_asp.airspaces)
+                asp, srcs = self._auto_asp.get(ll, self.asp_key.text().strip())
+            finally:
+                QApplication.restoreOverrideCursor()
+            self._airspaces, self._asp_sources = asp, srcs
+            if id(self._auto_asp.airspaces) != before:
+                L.airspace_layer(asp)
+            if not asp:
+                self.asp_lbl.setText(self._auto_asp.status)
+                m.warnings.append("AIRSPACE: not checked - " + self._auto_asp.status)
+        if self._airspaces:
+            back = L.transform(WGS84, work)
+
+            def from84(lon, lat):
+                q = back.transform(QgsPointXY(lon, lat))
+                return q.x(), q.y()
+            core.airspace.check(m, self._airspaces, self._to84_for(work), from84, self.asp_near.value(),
+                                sources=self._asp_sources)
+            self.asp_lbl.setText("%d airspace(s) from %s - %s" % (
+                len([a for a in self._airspaces if a.category != "ignore"]), ", ".join(self._asp_sources),
+                m.airspace.summary))
 
     def _draw_result(self, m, crs):
         out = L.output_layers(crs)
@@ -1673,7 +1718,7 @@ class MissionDock(QDockWidget):
             for i, w in enumerate(f.waypoints):
                 wps.append((QgsGeometry.fromPointXY(QgsPointXY(w.x, w.y)),
                             [f.index + 1, i, w.kind, round(w.alt, 1), round(w.speed, 1),
-                             round(w.photo_dist, 1)]))
+                             round(w.photo_dist, 1), i]))
         L.add(out[L.WAYPOINTS], wps)
         cov = m.coverage
         cl = L.coverage_layer(crs)
@@ -1765,7 +1810,69 @@ class MissionDock(QDockWidget):
             return False
         return True
 
+    def open_editor(self, then=None, action_label=None):
+        """Show the mission editor. then: called after the edits are applied (e.g. the export)."""
+        if not self._need_mission():
+            return None
+        from .editor import MissionEditorDialog
+        if self._editor is not None:
+            self._editor.close()
+        self._editor = MissionEditorDialog(self, then=then, action_label=action_label)
+        self._editor.finished.connect(lambda *_: setattr(self, "_editor", None))
+        self._editor.show()
+        self._editor.raise_()
+        return self._editor
+
+    def apply_edits(self, rows, reset=False):
+        """Apply edited waypoint rows to the mission, re-run the checks and redraw."""
+        m = self.mission
+        if reset:
+            core.editing.reset_edits(m)
+        res = core.editing.apply_edits(m, rows)
+        if res.changed or reset:
+            self._run_checks(m, self.work_crs, self._dem_fn, quiet=True)
+            self._draw_result(m, self.work_crs)
+            self.report.setPlainText(m.report())
+            self.profile.set_rows(m.profile if m.profile else [], self._m(self.tclear), self._unit)
+        self.edit_lbl.setText(("<b>Mission edited</b> – %d change(s) since planning. Exports and uploads use "
+                               "the edited flights; Live update is paused." % len(m.edits)) if m.edits else "")
+        return res
+
+    def waypoint_rows_from_layer(self):
+        """Rows from the 'Waypoints' layer (so edits made on the map count), or None if the layer
+        doesn't match the mission."""
+        lyr = L.find(L.WAYPOINTS)
+        m = self.mission
+        if lyr is None or m is None or lyr.fields().indexOf("wp") < 0:
+            return None
+        if lyr.isEditable() and lyr.isModified():
+            return None                                  # unsaved edits: the user decides (see editor)
+        xf = L.transform(lyr.crs(), self.work_crs)
+        rows = []
+        for ft in lyr.getFeatures():
+            g = ft.geometry()
+            if g is None or g.isEmpty():
+                continue
+            g = QgsGeometry(g)
+            g.transform(xf)
+            p = g.asPoint()
+            val = lambda k: None if ft[k] is None or str(ft[k]) == "NULL" else ft[k]
+            rows.append({"flight": val("flight"), "seq": val("seq"), "wp": val("wp"), "kind": val("kind"),
+                         "x": p.x(), "y": p.y(), "alt": val("alt_m"), "speed": val("speed_ms"),
+                         "photo_m": val("photo_m")})
+        if not rows:
+            return None
+        return rows
+
     def export(self):
+        if not self._need_mission():
+            return
+        if self.review_cb.isChecked():
+            self.open_editor(then=self._export_now, action_label="Apply && export…")
+            return
+        self._export_now()
+
+    def _export_now(self):
         if not self._need_mission():
             return
         key = self.fmt_cb.currentData()
@@ -1806,6 +1913,8 @@ class MissionDock(QDockWidget):
                 QApplication.restoreOverrideCursor()
             QMessageBox.information(self, "Export", "Wrote %d file(s):\n\n%s"
                                     % (len(files), "\n".join(files)))
+        except exporters.DJIExportError as e:
+            QMessageBox.warning(self, "Export", str(e))
         except Exception as e:
             QMessageBox.critical(self, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
 
@@ -1882,6 +1991,9 @@ class MissionDock(QDockWidget):
 
     def upload(self):
         if not self._need_mission():
+            return
+        if self.review_cb.isChecked():
+            self.open_editor(then=lambda: UploadDialog(self).exec(), action_label="Apply && upload…")
             return
         UploadDialog(self).exec()
 

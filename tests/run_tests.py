@@ -14,7 +14,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 QGIS = {"test_qgis.py", "test_qgis_dem.py", "test_qgis_v11.py", "test_brief_ui.py", "test_obstacles_ui.py",
-        "test_payload_ui.py", "test_units_ui.py"}
+        "test_payload_ui.py", "test_units_ui.py", "test_editor_ui.py"}
 
 
 def main():
