@@ -8,7 +8,7 @@ from qgis.PyQt.QtCore import QPoint, QEvent, Qt, QSize
 from qgis.PyQt.QtGui import QColor
 app = QgsApplication([], True); app.initQgis()
 from qgis.PyQt.QtCore import QSettings as _QS  # CLEAN_DMP_SETTINGS
-_QS().remove('dmp')
+_QS().remove('dmp'); _QS().setValue('dmp/review_before_export', False)  # export directly (editor tested in test_editor_ui)
 from qgis.testing.mocked import get_iface
 from qgis.gui import QgsMapMouseEvent
 iface = get_iface(); canvas = iface.mapCanvas(); canvas.resize(1000, 700)

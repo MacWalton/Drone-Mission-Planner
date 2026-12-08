@@ -253,12 +253,22 @@ def write_litchi_csv(mission, path, to_wgs84, flight_index=None, max_wp=99, **_)
 
 
 # --------------------------------------------------------------- DJI WPML
+# Structure follows DJI's WPML reference (Cloud API docs, dji-sdk/Cloud-API-Doc):
+#   wpmz/template.kml  - the editable route Pilot 2 / FlightHub 2 open (and rebuild the route from)
+#   wpmz/waylines.wpml - the executable route the aircraft flies
+# Both carry the aircraft/payload codes, every waypoint and every photo action.
 WPML_NS = "http://www.dji.com/wpmz/1.0.2"
+WPML_MAX_SPEED = 15.0          # m/s, upper limit for waypoint speeds in WPML
+
+
+class DJIExportError(ValueError):
+    """The mission can't be written as a DJI route (the message says what to do)."""
 
 
 def read_dji_template(path):
-    """droneEnumValue, droneSubEnumValue, payloadEnumValue from a mission file the
-    aircraft's own app created (e.g. DJI Fly / Pilot 2 KMZ)."""
+    """Aircraft-specific values from a route the aircraft's own app created (Pilot 2 / DJI Fly KMZ):
+    droneEnumValue, droneSubEnumValue, payloadEnumValue, the WPML namespace version and the
+    payload's image format (lenses). Exports copy these so the app accepts the file."""
     import re
     if not zipfile.is_zipfile(path):
         raise ValueError("%s is not a DJI waypoint file (.kmz)." % os.path.basename(path))
@@ -266,26 +276,64 @@ def read_dji_template(path):
         names = [n for n in z.namelist() if n.endswith((".kml", ".wpml"))]
         text = "".join(z.read(n).decode("utf-8", "ignore") for n in names)
     get = lambda tag: (re.search(r"<wpml:%s>\s*(-?\d+)\s*</wpml:%s>" % (tag, tag), text) or [None, None])[1]
+    ns = re.search(r'xmlns:wpml="(http://www\.dji\.com/wpmz/[0-9.]+)"', text)
+    fmt = re.search(r"<wpml:imageFormat>\s*([^<]+?)\s*</wpml:imageFormat>", text)
     out = {"drone": get("droneEnumValue"), "sub": get("droneSubEnumValue") or "0",
-           "payload": get("payloadEnumValue")}
+           "payload": get("payloadEnumValue"), "ns": ns.group(1) if ns else None,
+           "image_format": fmt.group(1) if fmt else None}
     if out["drone"] is None:
         raise ValueError("No droneEnumValue in %s - is it a DJI waypoint (KMZ) file?" % os.path.basename(path))
     return out
 
 
-def _wpml_header(mission, finish_action, enums=None):
+def default_image_format(drone):
+    """WPML imageFormat (which lenses take the photos) for a profile without a template."""
+    n = drone.name
+    cam = getattr(drone.camera, "name", "")
+    if any(k in n for k in ("Matrice 4T", "4TD", "3TD", "Mavic 3 Thermal", "Matrice 30T")):
+        return "wide,ir"
+    if "Multispectral" in n:
+        return "visible,narrow_band"
+    if "wide" in cam.lower() or any(k in n for k in ("Matrice 30", "Matrice 4E", "Matrice 4D", "Matrice 3D")):
+        return "wide"
+    return "visible"
+
+
+def dji_codes(mission, template=None):
+    """{'drone', 'sub', 'payload', 'ns', 'image_format'} for the export; raises DJIExportError when
+    the aircraft code is unknown and no template was given."""
     d = mission.drone
-    enum = [e.strip() for e in (d.drone_enum or "0,0").split(",")]   # "drone,payload[,sub]"
-    sub = enum[2] if len(enum) > 2 and enum[2] else "0"
-    enum = enum[:2]
-    if enums:
-        enum = [enums["drone"], enums["payload"] if enums.get("payload") is not None else ""]
-        sub = enums.get("sub") or "0"
-    now = int(time.time() * 1000)
-    return """<wpml:author>Drone Mission Planner</wpml:author>
-    <wpml:createTime>{now}</wpml:createTime>
-    <wpml:updateTime>{now}</wpml:updateTime>
-    <wpml:missionConfig>
+    parts = [e.strip() for e in (d.drone_enum or "").split(",")]
+    codes = {"drone": parts[0] if parts and parts[0] else None,
+             "payload": parts[1] if len(parts) > 1 and parts[1] else None,
+             "sub": parts[2] if len(parts) > 2 and parts[2] else "0",
+             "ns": None, "image_format": None}
+    if template:
+        t = read_dji_template(template)
+        for k in ("drone", "sub", "ns", "image_format"):
+            if t.get(k):
+                codes[k] = t[k]
+        if t.get("payload") is not None:
+            codes["payload"] = t["payload"]
+    if codes["drone"] is None and getattr(d, "platform", "") == "dji_fly":
+        raise DJIExportError(
+            "DJI Fly only flies a route written into one of its own route files. In DJI Fly on the "
+            "controller, create and save a small waypoint route; then use Upload to drone > Replace a "
+            "mission file made in DJI Fly (or copy that .kmz from Android/data/dji.go.v5/files/waypoint/<ID>/ "
+            "on the RC 2 to this computer and choose it as the DJI template when exporting).")
+    if codes["drone"] is None:
+        raise DJIExportError(
+            "DJI hasn't published the route code for the %s, so Pilot 2 would refuse this file. "
+            "In Pilot 2 on the aircraft, create and save any small waypoint route, copy its .kmz to "
+            "this computer and choose it as the DJI template when exporting." % d.name)
+    codes["payload"] = codes["payload"] if codes["payload"] is not None else "0"
+    codes["ns"] = codes["ns"] or WPML_NS
+    codes["image_format"] = codes["image_format"] or default_image_format(d)
+    return codes
+
+
+def _mission_config(mission, finish_action, codes):
+    return """<wpml:missionConfig>
       <wpml:flyToWaylineMode>safely</wpml:flyToWaylineMode>
       <wpml:finishAction>{fa}</wpml:finishAction>
       <wpml:exitOnRCLost>executeLostAction</wpml:exitOnRCLost>
@@ -300,41 +348,46 @@ def _wpml_header(mission, finish_action, enums=None):
         <wpml:payloadEnumValue>{pe}</wpml:payloadEnumValue>
         <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
       </wpml:payloadInfo>
-    </wpml:missionConfig>""".format(now=now, fa=finish_action, tsh=min(max(mission.height_m, 20), 1500),
-                                    gts=min(mission.drone.max_speed_ms, 15.0),
-                                    de=enum[0].strip(), pe=(enum[1].strip() or 0) if len(enum) > 1 else 0,
-                                    sub=sub)
+    </wpml:missionConfig>""".format(fa=finish_action, tsh=min(max(mission.height_m, 20.0), 1500.0),
+                                    gts=_dji_speed(mission, mission.drone.max_speed_ms),
+                                    de=codes["drone"], sub=codes["sub"], pe=codes["payload"])
 
 
-def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_):
-    """DJI WPML KMZ (Pilot 2 / FlightHub 2 / DJI Fly waypoints).
-    template: a KMZ made by the aircraft's own app - its drone/payload codes are
-    copied so the app accepts the file (needed for DJI Fly).
-    Photo trigger: distance -> multipleDistance photos; timed -> no photo actions
-    (use the camera's Timed shot); stop -> a waypoint per photo with hover + takePhoto."""
-    wps = _flight_wps(mission, flight_index)
-    tko, land = wps[0], wps[-1]
-    same_home = abs(land.x - tko.x) < 1.0 and abs(land.y - tko.y) < 1.0
-    body = wps[1:]          # incl. the point over home at the planned return height
-    finish = "goHome" if same_home else "noAction"
-    mode = getattr(mission.params, "photo_trigger", "distance")
-    if mode == "stop":
-        body = stop_points(mission, body)
-    enums = read_dji_template(template) if template else None
+def _dji_speed(mission, v):
+    top = min(mission.drone.max_speed_ms or WPML_MAX_SPEED, WPML_MAX_SPEED)
+    return max(1.0, min(float(v or mission.speed_ms or 5.0), top))
 
-    placemarks = []
-    action_id = 0
-    for idx, w in enumerate(body):
-        lon, lat = to_wgs84(w.x, w.y)
-        actions = ""
-        if idx == 0:
-            actions += """
+
+def _dji_actions(mission, body, mode):
+    """{waypoint index: action-group XML} - shared by template.kml and waylines.wpml."""
+    groups = {}
+    gid = [0]
+
+    def add(i, xml):
+        groups[i] = groups.get(i, "") + xml.replace("{G}", str(gid[0]))
+        gid[0] += 1
+
+    pitch = max(-90.0, min(35.0, float(mission.params.gimbal_pitch_deg)))
+    photo = """
+          <wpml:action>
+            <wpml:actionId>{A}</wpml:actionId>
+            <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
+            <wpml:actionActuatorFuncParam>
+              <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
+              <wpml:useGlobalPayloadLensIndex>1</wpml:useGlobalPayloadLensIndex>
+            </wpml:actionActuatorFuncParam>
+          </wpml:action>"""
+    for i, w in enumerate(body):
+        if i == 0:
+            add(i, """
         <wpml:actionGroup>
-          <wpml:actionGroupId>{g}</wpml:actionGroupId>
-          <wpml:actionGroupStartIndex>{i}</wpml:actionGroupStartIndex>
-          <wpml:actionGroupEndIndex>{i}</wpml:actionGroupEndIndex>
+          <wpml:actionGroupId>{G}</wpml:actionGroupId>
+          <wpml:actionGroupStartIndex>%d</wpml:actionGroupStartIndex>
+          <wpml:actionGroupEndIndex>%d</wpml:actionGroupEndIndex>
           <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
-          <wpml:actionTrigger><wpml:actionTriggerType>reachPoint</wpml:actionTriggerType></wpml:actionTrigger>
+          <wpml:actionTrigger>
+            <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
+          </wpml:actionTrigger>
           <wpml:action>
             <wpml:actionId>0</wpml:actionId>
             <wpml:actionActuatorFunc>gimbalRotate</wpml:actionActuatorFunc>
@@ -342,7 +395,7 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
               <wpml:gimbalHeadingYawBase>aircraft</wpml:gimbalHeadingYawBase>
               <wpml:gimbalRotateMode>absoluteAngle</wpml:gimbalRotateMode>
               <wpml:gimbalPitchRotateEnable>1</wpml:gimbalPitchRotateEnable>
-              <wpml:gimbalPitchRotateAngle>{pitch:.1f}</wpml:gimbalPitchRotateAngle>
+              <wpml:gimbalPitchRotateAngle>%.1f</wpml:gimbalPitchRotateAngle>
               <wpml:gimbalRollRotateEnable>0</wpml:gimbalRollRotateEnable>
               <wpml:gimbalRollRotateAngle>0</wpml:gimbalRollRotateAngle>
               <wpml:gimbalYawRotateEnable>0</wpml:gimbalYawRotateEnable>
@@ -352,57 +405,100 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
               <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
             </wpml:actionActuatorFuncParam>
           </wpml:action>
-        </wpml:actionGroup>""".format(g=action_id, i=idx, pitch=mission.params.gimbal_pitch_deg)
-            action_id += 1
+        </wpml:actionGroup>""" % (i, i, pitch))
         if mode == "stop" and w.shoot:
-            actions += """
+            add(i, """
         <wpml:actionGroup>
-          <wpml:actionGroupId>{g}</wpml:actionGroupId>
-          <wpml:actionGroupStartIndex>{i}</wpml:actionGroupStartIndex>
-          <wpml:actionGroupEndIndex>{i}</wpml:actionGroupEndIndex>
+          <wpml:actionGroupId>{G}</wpml:actionGroupId>
+          <wpml:actionGroupStartIndex>%d</wpml:actionGroupStartIndex>
+          <wpml:actionGroupEndIndex>%d</wpml:actionGroupEndIndex>
           <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
-          <wpml:actionTrigger><wpml:actionTriggerType>reachPoint</wpml:actionTriggerType></wpml:actionTrigger>
+          <wpml:actionTrigger>
+            <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
+          </wpml:actionTrigger>
           <wpml:action>
             <wpml:actionId>0</wpml:actionId>
             <wpml:actionActuatorFunc>hover</wpml:actionActuatorFunc>
             <wpml:actionActuatorFuncParam>
-              <wpml:hoverTime>{h:g}</wpml:hoverTime>
+              <wpml:hoverTime>%g</wpml:hoverTime>
             </wpml:actionActuatorFuncParam>
-          </wpml:action>
-          <wpml:action>
-            <wpml:actionId>1</wpml:actionId>
-            <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
-            <wpml:actionActuatorFuncParam>
-              <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
-              <wpml:useGlobalPayloadLensIndex>1</wpml:useGlobalPayloadLensIndex>
-            </wpml:actionActuatorFuncParam>
-          </wpml:action>
-        </wpml:actionGroup>""".format(g=action_id, i=idx, h=max(1.0, mission.params.stop_hover_s))
-            action_id += 1
-        elif mode == "distance" and w.photo_dist > 0 and idx + 1 < len(body):
-            actions += """
+          </wpml:action>%s
+        </wpml:actionGroup>""" % (i, i, max(1.0, mission.params.stop_hover_s), photo.replace("{A}", "1")))
+        elif mode == "distance" and w.photo_dist > 0 and i + 1 < len(body):
+            add(i, """
         <wpml:actionGroup>
-          <wpml:actionGroupId>{g}</wpml:actionGroupId>
-          <wpml:actionGroupStartIndex>{i}</wpml:actionGroupStartIndex>
-          <wpml:actionGroupEndIndex>{j}</wpml:actionGroupEndIndex>
+          <wpml:actionGroupId>{G}</wpml:actionGroupId>
+          <wpml:actionGroupStartIndex>%d</wpml:actionGroupStartIndex>
+          <wpml:actionGroupEndIndex>%d</wpml:actionGroupEndIndex>
           <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
           <wpml:actionTrigger>
             <wpml:actionTriggerType>multipleDistance</wpml:actionTriggerType>
-            <wpml:actionTriggerParam>{d:.2f}</wpml:actionTriggerParam>
-          </wpml:actionTrigger>
-          <wpml:action>
-            <wpml:actionId>0</wpml:actionId>
-            <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
-            <wpml:actionActuatorFuncParam>
-              <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
-              <wpml:useGlobalPayloadLensIndex>1</wpml:useGlobalPayloadLensIndex>
-            </wpml:actionActuatorFuncParam>
-          </wpml:action>
-        </wpml:actionGroup>""".format(g=action_id, i=idx, j=idx + 1, d=w.photo_dist)
-            action_id += 1
-        placemarks.append("""
+            <wpml:actionTriggerParam>%.2f</wpml:actionTriggerParam>
+          </wpml:actionTrigger>%s
+        </wpml:actionGroup>""" % (i, i + 1, w.photo_dist, photo.replace("{A}", "0")))
+    return groups
+
+
+def dji_route(mission, flight_index=None):
+    """(waypoints to write, finishAction, photo mode) for one DJI route file."""
+    wps = _flight_wps(mission, flight_index)
+    if len(wps) < 3:
+        raise DJIExportError("Flight %d has fewer than 2 waypoints after take-off - nothing to fly."
+                             % ((flight_index or 0) + 1))
+    tko, land = wps[0], wps[-1]
+    same_home = abs(land.x - tko.x) < 1.0 and abs(land.y - tko.y) < 1.0
+    body = wps[1:]          # the aircraft takes off itself; incl. the point over home at the return height
+    mode = getattr(mission.params, "photo_trigger", "distance")
+    if mode == "stop":
+        body = stop_points(mission, body)
+    return body, ("goHome" if same_home else "noAction"), mode
+
+
+def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_):
+    """DJI WPML KMZ (Pilot 2 / FlightHub 2 / DJI Fly waypoints).
+    template: a KMZ made by the aircraft's own app - its aircraft/payload codes, WPML version and
+    image format are copied so the app accepts the file (needed for DJI Fly and the Matrice 400).
+    Photo trigger: distance -> multipleDistance photos; timed -> no photo actions
+    (use the camera's Timed shot); stop -> a waypoint per photo with hover + takePhoto."""
+    codes = dji_codes(mission, template)
+    body, finish, mode = dji_route(mission, flight_index)
+    if mode == "distance" and getattr(mission.drone, "platform", "") == "dji_fly":
+        raise DJIExportError(
+            "DJI Fly can't take photos every N metres from a route file, so this route would fly without "
+            "taking photos. Set the photo trigger to 'Camera timed shot' (start Timed shot on the camera "
+            "before the route) or 'Stop & shoot', plan again and export.")
+    actions = _dji_actions(mission, body, mode)
+    if template and _template_routes(template):
+        # the app's own file is the pattern: keep everything it wrote, swap in our route
+        _write_from_template(mission, path, to_wgs84, flight_index, template, body, finish, actions)
+        return
+    pitch = max(-90.0, min(35.0, float(mission.params.gimbal_pitch_deg)))
+    tpl_pms, wl_pms = [], []
+    for idx, w in enumerate(body):
+        lon, lat = to_wgs84(w.x, w.y)
+        spd = _dji_speed(mission, w.speed)
+        act = actions.get(idx, "")
+        tpl_pms.append("""
       <Placemark>
-        <Point><coordinates>{lon:.8f},{lat:.8f}</coordinates></Point>
+        <Point>
+          <coordinates>{lon:.8f},{lat:.8f}</coordinates>
+        </Point>
+        <wpml:index>{i}</wpml:index>
+        <wpml:ellipsoidHeight>{alt:.2f}</wpml:ellipsoidHeight>
+        <wpml:height>{alt:.2f}</wpml:height>
+        <wpml:useGlobalHeight>0</wpml:useGlobalHeight>
+        <wpml:useGlobalSpeed>0</wpml:useGlobalSpeed>
+        <wpml:waypointSpeed>{spd:.2f}</wpml:waypointSpeed>
+        <wpml:useGlobalHeadingParam>1</wpml:useGlobalHeadingParam>
+        <wpml:useGlobalTurnParam>1</wpml:useGlobalTurnParam>
+        <wpml:useStraightLine>1</wpml:useStraightLine>
+        <wpml:gimbalPitchAngle>{pitch:.1f}</wpml:gimbalPitchAngle>{act}
+      </Placemark>""".format(lon=lon, lat=lat, i=idx, alt=w.alt, spd=spd, pitch=pitch, act=act))
+        wl_pms.append("""
+      <Placemark>
+        <Point>
+          <coordinates>{lon:.8f},{lat:.8f}</coordinates>
+        </Point>
         <wpml:index>{i}</wpml:index>
         <wpml:executeHeight>{alt:.2f}</wpml:executeHeight>
         <wpml:waypointSpeed>{spd:.2f}</wpml:waypointSpeed>
@@ -410,6 +506,7 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
           <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>
           <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>
           <wpml:waypointPoiPoint>0.000000,0.000000,0.000000</wpml:waypointPoiPoint>
+          <wpml:waypointHeadingAngleEnable>0</wpml:waypointHeadingAngleEnable>
           <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>
         </wpml:waypointHeadingParam>
         <wpml:waypointTurnParam>
@@ -417,22 +514,33 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
           <wpml:waypointTurnDampingDist>0</wpml:waypointTurnDampingDist>
         </wpml:waypointTurnParam>
         <wpml:useStraightLine>1</wpml:useStraightLine>{act}
-      </Placemark>""".format(lon=lon, lat=lat, i=idx, alt=w.alt, spd=w.speed or mission.speed_ms,
-                             act=actions))
+        <wpml:waypointGimbalHeadingParam>
+          <wpml:waypointGimbalPitchAngle>{pitch:.1f}</wpml:waypointGimbalPitchAngle>
+          <wpml:waypointGimbalYawAngle>0</wpml:waypointGimbalYawAngle>
+        </wpml:waypointGimbalHeadingParam>
+      </Placemark>""".format(lon=lon, lat=lat, i=idx, alt=w.alt, spd=spd, pitch=pitch, act=act))
 
-    header = _wpml_header(mission, finish, enums)
-    template = """<?xml version="1.0" encoding="UTF-8"?>
+    now = int(time.time() * 1000)
+    cfg = _mission_config(mission, finish, codes)
+    auto_spd = _dji_speed(mission, mission.speed_ms)
+    trans_spd = _dji_speed(mission, mission.drone.max_speed_ms)
+    template_kml = """<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="{ns}">
   <Document>
-    {header}
+    <wpml:author>Drone Mission Planner</wpml:author>
+    <wpml:createTime>{now}</wpml:createTime>
+    <wpml:updateTime>{now}</wpml:updateTime>
+    {cfg}
     <Folder>
       <wpml:templateType>waypoint</wpml:templateType>
+      <wpml:useGlobalTransitionalSpeed>0</wpml:useGlobalTransitionalSpeed>
       <wpml:templateId>0</wpml:templateId>
       <wpml:waylineCoordinateSysParam>
         <wpml:coordinateMode>WGS84</wpml:coordinateMode>
         <wpml:heightMode>relativeToStartPoint</wpml:heightMode>
       </wpml:waylineCoordinateSysParam>
       <wpml:autoFlightSpeed>{spd:.2f}</wpml:autoFlightSpeed>
+      <wpml:transitionalSpeed>{tspd:.2f}</wpml:transitionalSpeed>
       <wpml:globalHeight>{h:.2f}</wpml:globalHeight>
       <wpml:caliFlightEnable>0</wpml:caliFlightEnable>
       <wpml:gimbalPitchMode>usePointSetting</wpml:gimbalPitchMode>
@@ -440,26 +548,24 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
         <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>
         <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>
         <wpml:waypointPoiPoint>0.000000,0.000000,0.000000</wpml:waypointPoiPoint>
+        <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>
         <wpml:waypointHeadingPoiIndex>0</wpml:waypointHeadingPoiIndex>
       </wpml:globalWaypointHeadingParam>
       <wpml:globalWaypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:globalWaypointTurnMode>
       <wpml:globalUseStraightLine>1</wpml:globalUseStraightLine>{pms}
+      <wpml:payloadParam>
+        <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
+        <wpml:imageFormat>{fmt}</wpml:imageFormat>
+      </wpml:payloadParam>
     </Folder>
   </Document>
 </kml>
-""".format(ns=WPML_NS, header=header, spd=mission.speed_ms, h=mission.height_m,
-           pms="".join(placemarks))
+""".format(ns=codes["ns"], now=now, cfg=cfg, spd=auto_spd, tspd=trans_spd, h=mission.height_m,
+           pms="".join(tpl_pms), fmt=codes["image_format"])
     waylines = """<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="{ns}">
   <Document>
-    <wpml:missionConfig>
-      <wpml:flyToWaylineMode>safely</wpml:flyToWaylineMode>
-      <wpml:finishAction>{fa}</wpml:finishAction>
-      <wpml:exitOnRCLost>executeLostAction</wpml:exitOnRCLost>
-      <wpml:executeRCLostAction>goBack</wpml:executeRCLostAction>
-      <wpml:takeOffSecurityHeight>{tsh:.1f}</wpml:takeOffSecurityHeight>
-      <wpml:globalTransitionalSpeed>{gts:.1f}</wpml:globalTransitionalSpeed>
-    </wpml:missionConfig>
+    {cfg}
     <Folder>
       <wpml:templateId>0</wpml:templateId>
       <wpml:executeHeightMode>relativeToStartPoint</wpml:executeHeightMode>
@@ -470,16 +576,271 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
     </Folder>
   </Document>
 </kml>
-""".format(ns=WPML_NS, fa=finish, tsh=min(max(mission.height_m, 20), 1500),
-           gts=min(mission.drone.max_speed_ms, 15.0),
+""".format(ns=codes["ns"], cfg=cfg,
            dist=sum(f.distance_m for f in mission.flights) if flight_index is None
            else mission.flights[flight_index].distance_m,
            dur=mission.total_time_s if flight_index is None
            else mission.flights[flight_index].duration_s,
-           spd=mission.speed_ms, pms="".join(placemarks))
+           spd=auto_spd, pms="".join(wl_pms))
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("wpmz/template.kml", template)
+        z.writestr("wpmz/template.kml", template_kml)
         z.writestr("wpmz/waylines.wpml", waylines)
+
+
+def _template_routes(template):
+    """True if the template KMZ holds a waypoint route (template.kml + waylines.wpml with waypoints)
+    that can be used as the pattern for the export."""
+    try:
+        with zipfile.ZipFile(template) as z:
+            names = z.namelist()
+            if "wpmz/template.kml" not in names or "wpmz/waylines.wpml" not in names:
+                return False
+            tk = z.read("wpmz/template.kml").decode("utf-8", "ignore")
+            wl = z.read("wpmz/waylines.wpml").decode("utf-8", "ignore")
+    except (zipfile.BadZipFile, OSError, KeyError):
+        return False
+    return ("<Placemark" in tk and "<Placemark" in wl
+            and ">waypoint<" in tk.replace(" ", "") and "wpml:index" in wl)
+
+
+def _route_spec(mission, to_wgs84, flight_index, body, finish, actions):
+    """What a route file needs, independent of the file layout (see _write_into_template)."""
+    import xml.etree.ElementTree as ET
+    f = mission.flights[flight_index or 0]
+    hx, hy, halt = home_of(mission, flight_index)
+    hlon, hlat = to_wgs84(hx, hy)
+    pts = []
+    for i, w in enumerate(body):
+        lon, lat = to_wgs84(w.x, w.y)
+        xml = actions.get(i, "")
+        acts = list(ET.fromstring('<r xmlns:wpml="%s">%s</r>' % (WPML_NS, xml))) if xml else []
+        pts.append((lon, lat, w.alt, _dji_speed(mission, w.speed), acts))
+    return {"points": pts, "auto_speed": _dji_speed(mission, mission.speed_ms), "height": mission.height_m,
+            "finish": finish, "distance": f.distance_m, "duration": f.duration_s,
+            "pitch": max(-90.0, min(35.0, float(mission.params.gimbal_pitch_deg))),
+            "home": (hlat, hlon, halt), "max_speed": _dji_speed(mission, mission.drone.max_speed_ms)}
+
+
+def route_spec_from_kmz(path):
+    """Route spec read back from a DJI WPML KMZ (e.g. one exported earlier), for writing it into
+    a file made by DJI Fly / Pilot 2."""
+    import re
+    import xml.etree.ElementTree as ET
+    with zipfile.ZipFile(path) as z:
+        wl = z.read("wpmz/waylines.wpml")
+    ns = re.search(rb'xmlns:wpml="([^"]+)"', wl).group(1).decode()
+    K, W = "{http://www.opengis.net/kml/2.2}", "{%s}" % ns
+    doc = ET.fromstring(wl).find(K + "Document")
+    folder = doc.find(K + "Folder")
+    cfg = doc.find(W + "missionConfig")
+    pts = []
+    for pm in folder.findall(K + "Placemark"):
+        lon, lat = [float(v) for v in pm.findtext(K + "Point/" + K + "coordinates").strip().split(",")[:2]]
+        pts.append((lon, lat, float(pm.findtext(W + "executeHeight") or 0),
+                    float(pm.findtext(W + "waypointSpeed") or folder.findtext(W + "autoFlightSpeed") or 5),
+                    pm.findall(W + "actionGroup")))
+    if not pts:
+        raise DJIExportError("%s has no waypoints." % os.path.basename(path))
+    pitch = pm.findtext(W + "waypointGimbalHeadingParam/" + W + "waypointGimbalPitchAngle")
+    return {"points": pts, "auto_speed": float(folder.findtext(W + "autoFlightSpeed") or 5),
+            "height": max(p[2] for p in pts), "finish": cfg.findtext(W + "finishAction") if cfg is not None else "goHome",
+            "distance": float(folder.findtext(W + "distance") or 0), "duration": float(folder.findtext(W + "duration") or 0),
+            "pitch": float(pitch) if pitch is not None else -90.0, "home": None,
+            "max_speed": float(cfg.findtext(W + "globalTransitionalSpeed") or 10) if cfg is not None else 10.0}
+
+
+def _write_from_template(mission, path, to_wgs84, flight_index, template, body, finish, actions):
+    _write_into_template(path, template, _route_spec(mission, to_wgs84, flight_index, body, finish, actions))
+
+
+def _write_into_template(path, template, spec):
+    """Write a route into a copy of a KMZ made by DJI Fly / Pilot 2 on the aircraft.
+    Every element the app wrote is kept (aircraft codes, mission settings, the layout of a
+    waypoint); waypoints, heights, speeds and actions are replaced with the route in spec.
+    This is the most reliable way to get a route into DJI Fly, which has no import."""
+    import copy as _copy
+    import re
+    import xml.etree.ElementTree as ET
+    KML = "http://www.opengis.net/kml/2.2"
+    with zipfile.ZipFile(template) as z:
+        entries = [(i, z.read(i.filename)) for i in z.infolist()]
+    raw = dict((i.filename, b) for i, b in entries)
+    ns = re.search(rb'xmlns:wpml="([^"]+)"', raw["wpmz/template.kml"]).group(1).decode()
+    ET.register_namespace("", KML)
+    ET.register_namespace("wpml", ns)
+    K, W = "{%s}" % KML, "{%s}" % ns
+    pitch = spec["pitch"]
+
+    def retag(e):
+        """Copy of an action element with its wpml tags in the template's namespace version."""
+        e = _copy.deepcopy(e)
+        for x in e.iter():
+            if x.tag.startswith("{http://www.dji.com/wpmz/"):
+                x.tag = W + x.tag.split("}", 1)[1]
+        return e
+
+    def sub(parent, tag, text, after=None):
+        """Set (or create) parent/wpml:tag; new elements go right after `after` if given."""
+        e = parent.find(W + tag)
+        if e is None:
+            e = ET.Element(W + tag)
+            if after is not None and parent.find(W + after) is not None:
+                kids = list(parent)
+                parent.insert(kids.index(parent.find(W + after)) + 1, e)
+            else:
+                parent.append(e)
+        e.text = text
+        return e
+
+    def fix_config(doc):
+        cfg = doc.find(W + "missionConfig")
+        if cfg is None:
+            return
+        sub(cfg, "finishAction", spec["finish"])
+        gts = cfg.find(W + "globalTransitionalSpeed")
+        if gts is not None:
+            gts.text = "%.1f" % max(1.0, min(float(gts.text or 0) or spec["max_speed"], WPML_MAX_SPEED))
+        ref = cfg.find(W + "takeOffRefPoint")
+        if ref is not None and spec.get("home"):
+            ref.text = "%.6f,%.6f,%.6f" % spec["home"]
+
+    def rebuild(name, is_template):
+        root = ET.fromstring(raw[name])
+        doc = root.find(K + "Document")
+        fix_config(doc)
+        folder = doc.find(K + "Folder")
+        olds = folder.findall(K + "Placemark")
+        pattern = olds[0]
+        at = list(folder).index(pattern)
+        for o in olds:
+            folder.remove(o)
+        csp = folder.find(W + "waylineCoordinateSysParam")
+        if csp is not None and csp.find(W + "heightMode") is not None:
+            csp.find(W + "heightMode").text = "relativeToStartPoint"
+        if folder.find(W + "executeHeightMode") is not None:
+            folder.find(W + "executeHeightMode").text = "relativeToStartPoint"
+        if folder.find(W + "autoFlightSpeed") is not None:
+            folder.find(W + "autoFlightSpeed").text = "%.2f" % spec["auto_speed"]
+        if folder.find(W + "globalHeight") is not None:
+            folder.find(W + "globalHeight").text = "%.2f" % spec["height"]
+        if folder.find(W + "distance") is not None:
+            folder.find(W + "distance").text = "%.1f" % spec["distance"]
+        if folder.find(W + "duration") is not None:
+            folder.find(W + "duration").text = "%.1f" % spec["duration"]
+        for idx, (lon, lat, alt, spd, acts) in enumerate(spec["points"]):
+            pm = _copy.deepcopy(pattern)
+            kids = list(pm)
+            olds_g = pm.findall(W + "actionGroup")
+            gat = kids.index(olds_g[0]) if olds_g else None
+            for g in olds_g:
+                pm.remove(g)
+            c = pm.find(K + "Point/" + K + "coordinates")
+            nc = len((c.text or "0,0").strip().split(","))
+            c.text = ("%.8f,%.8f" % (lon, lat)) + (",%.2f" % alt if nc >= 3 else "")
+            sub(pm, "index", str(idx))
+            sp = "%.2f" % spd
+            if is_template:
+                sub(pm, "useGlobalHeight", "0", after="index")
+                sub(pm, "ellipsoidHeight", "%.2f" % alt, after="index")
+                sub(pm, "height", "%.2f" % alt, after="ellipsoidHeight")
+                sub(pm, "useGlobalSpeed", "0", after="useGlobalHeight")
+                sub(pm, "waypointSpeed", sp, after="useGlobalSpeed")
+                if pm.find(W + "gimbalPitchAngle") is not None or folder.findtext(W + "gimbalPitchMode") == "usePointSetting":
+                    sub(pm, "gimbalPitchAngle", "%.1f" % pitch)
+            else:
+                sub(pm, "executeHeight", "%.2f" % alt, after="index")
+                sub(pm, "waypointSpeed", sp, after="executeHeight")
+                gp = pm.find(W + "waypointGimbalHeadingParam/" + W + "waypointGimbalPitchAngle")
+                if gp is not None:
+                    gp.text = "%.1f" % pitch
+            if gat is None:
+                gh = pm.find(W + "waypointGimbalHeadingParam")
+                gat = list(pm).index(gh) if gh is not None else len(pm)
+            for k_, g in enumerate(acts):
+                pm.insert(gat + k_, retag(g))
+            folder.insert(at + idx, pm)
+        return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
+
+    new = {"wpmz/template.kml": rebuild("wpmz/template.kml", True),
+           "wpmz/waylines.wpml": rebuild("wpmz/waylines.wpml", False)}
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for info, data in entries:
+            if info.filename.endswith("/"):
+                z.writestr(info, data)
+            else:
+                z.writestr(info.filename, new.get(info.filename, data))
+
+
+def check_dji_kmz(path):
+    """Structural check of a DJI WPML KMZ against DJI's published element rules.
+    Returns a list of problems (empty = OK)."""
+    import xml.etree.ElementTree as ET
+    probs = []
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        return ["not a zip (.kmz) file"]
+    names = z.namelist()
+    for need in ("wpmz/template.kml", "wpmz/waylines.wpml"):
+        if need not in names:
+            probs.append("missing %s" % need)
+    if probs:
+        return probs
+    K = "{http://www.opengis.net/kml/2.2}"
+    for name in ("wpmz/template.kml", "wpmz/waylines.wpml"):
+        raw = z.read(name).decode("utf-8")
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as e:
+            probs.append("%s: XML error %s" % (name, e))
+            continue
+        import re
+        m = re.search(r'xmlns:wpml="([^"]+)"', raw)
+        W = "{%s}" % (m.group(1) if m else WPML_NS)
+        doc = root.find(K + "Document")
+        cfg = doc.find(W + "missionConfig")
+        if cfg is None:
+            probs.append("%s: no missionConfig" % name)
+        else:
+            for tag in ("droneInfo/" + W + "droneEnumValue", "payloadInfo/" + W + "payloadEnumValue"):
+                e = cfg.find(W + tag)
+                if e is None or not (e.text or "").strip().lstrip("-").isdigit():
+                    probs.append("%s: %s missing or not a number" % (name, tag.replace(W, "")))
+        folder = doc.find(K + "Folder")
+        pms = folder.findall(K + "Placemark")
+        if not pms:
+            probs.append("%s: no waypoints" % name)
+        idx = [int(p.find(W + "index").text) for p in pms]
+        if idx != list(range(len(pms))):
+            probs.append("%s: waypoint indexes not 0..n-1" % name)
+        groups = []
+        for p in pms:
+            if name.endswith(".kml"):
+                for tag in ("useGlobalHeight", "useGlobalSpeed", "useGlobalHeadingParam", "useGlobalTurnParam"):
+                    if p.find(W + tag) is None:
+                        probs.append("template.kml waypoint %s: no %s" % (p.find(W + "index").text, tag))
+                if p.find(W + "useGlobalHeight").text == "0" and p.find(W + "height") is None:
+                    probs.append("template.kml waypoint %s: no height" % p.find(W + "index").text)
+                if (folder.findtext(W + "gimbalPitchMode") == "usePointSetting"
+                        and p.find(W + "gimbalPitchAngle") is None):
+                    probs.append("template.kml waypoint %s: no gimbalPitchAngle" % p.find(W + "index").text)
+            else:
+                if p.find(W + "executeHeight") is None:
+                    probs.append("waylines.wpml waypoint %s: no executeHeight" % p.find(W + "index").text)
+                sp = p.findtext(W + "waypointSpeed")
+                if sp is None or not (0 < float(sp) <= WPML_MAX_SPEED):
+                    probs.append("waylines.wpml waypoint %s: speed %s outside (0, 15] m/s"
+                                 % (p.find(W + "index").text, sp))
+            for g in p.findall(W + "actionGroup"):
+                groups.append(int(g.findtext(W + "actionGroupId")))
+                a, b = int(g.findtext(W + "actionGroupStartIndex")), int(g.findtext(W + "actionGroupEndIndex"))
+                if not (0 <= a <= b < len(pms)):
+                    probs.append("%s: action group %s range %d-%d outside the route" % (name, groups[-1], a, b))
+        if len(set(groups)) != len(groups):
+            probs.append("%s: duplicate action group ids" % name)
+        if name.endswith(".kml") and folder.find(W + "payloadParam/" + W + "imageFormat") is None:
+            probs.append("template.kml: no payloadParam/imageFormat")
+    return probs
 
 
 # ------------------------------------------------------------ KML / JSON
@@ -656,7 +1017,8 @@ def brief_content(mission, to_wgs84, path=None):
                             "flight." % (ar.checked, ", ".join(ar.sources) or "-")}
     return {"title": mission_title(m, path), "sub": sub, "airspace": airspace,
             "summary": summary, "stations": stations, "flights": flights, "payload": payload,
-            "terrain": terrain, "warnings": list(m.warnings),
+            "terrain": terrain, "warnings": (["Edited after planning: " + "; ".join(m.edits)] if m.edits else [])
+            + list(m.warnings),
             "check": "Check airspace, NOTAMs, weather and the mission preview in the flight app before each flight."}
 
 

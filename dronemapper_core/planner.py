@@ -135,6 +135,9 @@ class Mission:
     ground: object = None             # f(x, y) -> m AMSL used for planning (DEM), if any
     daylight: object = None           # daylight.DaylightReport (set by daylight.analyse)
     airspace: object = None           # airspace.AirspaceReport (set by airspace.check)
+    edits: list = field(default_factory=list)      # changes made after planning (editing.apply_edits)
+    planned_flights: list = None      # the flights as planned, kept once the mission is edited
+    plan_warnings: list = None
 
     @property
     def waypoints(self):
@@ -261,6 +264,10 @@ class Mission:
         if self.airspace is not None:
             lines.append("")
             lines.append(self.airspace.text())
+        if self.edits:
+            lines.append("")
+            lines.append("Edited after planning (%d change(s)):" % len(self.edits))
+            lines += ["  " + e for e in self.edits]
         for w in self.warnings:
             lines.append("WARNING: " + w)
         return "\n".join(lines)

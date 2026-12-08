@@ -196,7 +196,8 @@ def output_layers(crs):
                                ("ends_by", T_STR)], _style_routes),
         WAYPOINTS: get_or_create(WAYPOINTS, "Point", crs,
                                  [("flight", T_INT), ("seq", T_INT), ("kind", T_STR),
-                                  ("alt_m", T_DBL), ("speed_ms", T_DBL), ("photo_m", T_DBL)],
+                                  ("alt_m", T_DBL), ("speed_ms", T_DBL), ("photo_m", T_DBL),
+                                  ("wp", T_INT)],
                                  _style_wps),
         PHOTOS: get_or_create(PHOTOS, "Point", crs, [("n", T_INT)], _style_photos),
         FOOTPRINTS: get_or_create(FOOTPRINTS, "Polygon", crs,
@@ -204,6 +205,10 @@ def output_layers(crs):
                                    ("across_m", T_DBL), ("along_m", T_DBL), ("heading", T_DBL)],
                                   _style_footprints),
     }
+    wl = out[WAYPOINTS]                      # layers from older versions: add the 'wp' id field
+    if wl.fields().indexOf("wp") < 0:
+        wl.dataProvider().addAttributes([QgsField("wp", T_INT)])
+        wl.updateFields()
     for lyr in out.values():                 # working CRS may have changed
         if lyr.crs() != crs:
             clear(lyr)

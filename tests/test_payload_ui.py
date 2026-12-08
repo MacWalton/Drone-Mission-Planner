@@ -5,7 +5,7 @@ sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else REPO + "/qgis"); sys.pa
 from qgis.core import *
 app = QgsApplication([], True); app.initQgis()
 from qgis.PyQt.QtCore import QSettings as _QS  # CLEAN_DMP_SETTINGS
-_QS().remove('dmp')
+_QS().remove('dmp'); _QS().setValue('dmp/review_before_export', False)  # export directly (editor tested in test_editor_ui)
 from qgis.PyQt.QtCore import QSettings
 QSettings().remove("dmp/payload_items"); QSettings().setValue("dmp/height_unit", "m")
 from fake_iface import FakeIface

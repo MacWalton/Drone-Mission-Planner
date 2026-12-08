@@ -8,7 +8,7 @@ from qgis.PyQt.QtCore import QSize
 from qgis.PyQt.QtGui import QColor
 app = QgsApplication([], True); app.initQgis()
 from qgis.PyQt.QtCore import QSettings as _QS  # CLEAN_DMP_SETTINGS
-_QS().remove('dmp')
+_QS().remove('dmp'); _QS().setValue('dmp/review_before_export', False)  # export directly (editor tested in test_editor_ui)
 sys.path.insert(0, REPO + '/tests'); from fake_iface import FakeIface
 iface = FakeIface(); canvas = iface.mapCanvas(); canvas.resize(1000, 700)
 c3857 = QgsCoordinateReferenceSystem("EPSG:3857"); canvas.setDestinationCrs(c3857)

@@ -7,7 +7,7 @@ from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtWidgets import QApplication
 app = QgsApplication([], True); app.initQgis()
 from qgis.PyQt.QtCore import QSettings as _QS  # CLEAN_DMP_SETTINGS
-_QS().remove('dmp')
+_QS().remove('dmp'); _QS().setValue('dmp/review_before_export', False)  # export directly (editor tested in test_editor_ui)
 from qgis.testing.mocked import get_iface
 iface = get_iface()
 canvas = iface.mapCanvas()

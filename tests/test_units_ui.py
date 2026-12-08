@@ -5,7 +5,7 @@ sys.path.insert(0, REPO + "/qgis"); sys.path.insert(0, REPO + "/tests")
 from qgis.core import *
 app = QgsApplication([], True); app.initQgis()
 from qgis.PyQt.QtCore import QSettings as _QS  # CLEAN_DMP_SETTINGS
-_QS().remove('dmp')
+_QS().remove('dmp'); _QS().setValue('dmp/review_before_export', False)  # export directly (editor tested in test_editor_ui)
 from fake_iface import FakeIface
 from qgis.PyQt.QtCore import QSettings
 QSettings().setValue("dmp/height_unit", "m")
