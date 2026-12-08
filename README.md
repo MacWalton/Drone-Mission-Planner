@@ -1,11 +1,15 @@
-# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.12)
+# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.13)
 
 Plan drone mapping missions from a drawn polygon/line or an imported GIS/CAD file, tune them for wind,
 temperature, altitude and payload, plan the battery changes for big jobs and long linear features, and send
 the flights to the aircraft. One shared planning engine
 (`dronemapper_core`) drives both GIS front-ends, so both give identical missions.
 
-Download the install zips from the repository's **Releases** page, or build them yourself (see *Development*).
+**Download v1.13.0:** [QGIS plugin](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.13.0/drone_mission_planner_qgis.zip) ·
+[ArcGIS Pro toolbox](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.13.0/DroneMissionPlanner_ArcGISPro.zip) ·
+[release notes](https://github.com/MacWalton/Drone-Mission-Planner/releases/tag/v1.13.0) · older versions on the
+[Releases](https://github.com/MacWalton/Drone-Mission-Planner/releases) page. You can also build the zips yourself
+(see *Development*).
 
 | Package | Install |
 |---|---|
@@ -15,6 +19,24 @@ Download the install zips from the repository's **Releases** page, or build them
 Live MAVLink upload needs **pymavlink** (optional):
 - QGIS: open the *OSGeo4W Shell* → `python -m pip install pymavlink`, restart QGIS.
 - ArcGIS Pro: *Package Manager* → clone the default environment → add `pymavlink` (or `python -m pip install pymavlink` in the clone's Python Command Prompt).
+
+## What's new in v1.13
+
+- **Edit the mission before writing files.** You can move, insert, delete or reorder waypoints, change heights,
+  speeds and photo spacing (one at a time or for a whole flight), and drop a flight. Flight time, battery and
+  photos are re-estimated as you edit. In QGIS, *Export* and *Upload* open the editor first. In ArcGIS Pro,
+  edit the `_waypoints` output and run the tool again with it. See
+  [Editing the mission before export](#editing-the-mission-before-export).
+- **DJI `.kmz` files fixed.** Files now follow DJI's WPML rules, so Pilot 2 and DJI Fly load them with heights
+  and photo actions intact. Aircraft codes are in both route files.
+- **DJI Fly (Mini 4 Pro / Mini 5 Pro, DJI RC 2).** The route is written into one of DJI Fly's own route files, so
+  DJI Fly accepts it. See [Getting a route into DJI Fly](#dji-mini-pro-series).
+- **No more broken files.** The export stops with an explanation instead of writing a file the aircraft would
+  refuse: a missing DJI Fly / Pilot 2 template, or *Every N m* photos on DJI Fly.
+
+**Tried a v1.13 route on a real DJI RC 2 / DJI Fly or Pilot 2?** It hasn't been flown yet. Please start with a
+short 2–3 waypoint route and report how it went in
+[Issues](https://github.com/MacWalton/Drone-Mission-Planner/issues).
 
 ## Screenshots
 
@@ -29,6 +51,9 @@ shown side by side rather than inside the full QGIS window.*
 
 **QGIS – the mission report in the panel (heights, GSD, flights, batteries, field schedule, checks)**
 ![Mission report in the QGIS panel](docs/screenshots/qgis_area_report.png)
+
+**QGIS – the mission editor (v1.13): change waypoints, heights, speeds and photo spacing before export**
+<img src="docs/screenshots/qgis_mission_editor.png" alt="Mission editor" width="720">
 
 **Upload to drone – MAVLink, copy to controller / SD card, or replace a DJI Fly mission**
 <img src="docs/screenshots/qgis_upload_dialog.png" alt="Upload dialog" width="620">
@@ -533,7 +558,7 @@ Always check the mission in the flight app before flying, and comply with local 
 
 ```
 drone_mission_planner/          QGIS plugin
-  plugin.py  dock.py  maptools.py  layers.py  profile_widget.py  metadata.txt  icon.png
+  plugin.py  dock.py  editor.py  maptools.py  layers.py  profile_widget.py  metadata.txt  icon.png
   dronemapper_core/             shared engine
 DroneMissionPlanner/            ArcGIS Pro
   DroneMissionPlanner.pyt       5 tools: Area mission, Route mission, Flight Time Calculator, Upload Mission,
@@ -549,7 +574,9 @@ dronemapper_core/
   logistics.py       field schedule: battery sets, chargers, charge/swap/drive times
   dem.py             DEM download (Copernicus GLO-30, AWS Terrain Tiles), PNG decoder, fast sampler
   terrain.py         terrain clearance / height-limit checks, GSD over terrain, route profile
-  exporters.py       DJI WPML, QGC .plan, Mission Planner, Litchi, KML, GeoJSON, CSV, field brief (HTML)
+  exporters.py       DJI WPML, QGC .plan, Mission Planner, Litchi, KML, GeoJSON, CSV, field brief (HTML);
+                     writes routes into DJI Fly / Pilot 2 files; DJI WPML structure check
+  editing.py         edit a planned mission: waypoint rows, re-estimates, warnings, reset, plan id
   airspace.py        airspace: OpenAir / GeoJSON / ED-269 / layers, FAA & openAIP download, 3-D mission check
   daylight.py        flight date: sun position, sunrise/sunset, twilight, sun height per flight
   footprints.py      photo positions along the flights and image footprints (terrain-aware)
@@ -640,7 +667,7 @@ tools/build.py             copies the engine into both plugins and writes dist/*
 tests/                     test scripts, a headless QGIS iface, an arcpy stand-in, sample DEM/CAD data
 docs/examples/             example mission reports (PDF) and field briefs (HTML)
 docs/screenshots/          README images (tools/make_*_screenshots.py)
-docs/releases/             release notes (v1.7.0 – v1.12.0)
+docs/releases/             release notes (v1.7.0 – v1.13.0)
 ```
 
 ```
