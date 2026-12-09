@@ -13,7 +13,7 @@ assert [m for l, m in arcpy.MSGS if "Edited waypoints" in m], "tells the user ho
 def as_input(name, rows, change=None):
     geoms, attrs = [], []
     for r in rows:
-        (x, y), fl, seq, kind, alt, spd, ph, wp, pid = r
+        (x, y), fl, seq, kind, alt, spd, ph, wp, pid = r[:9]
         a = dict(flight=fl, seq=seq, kind=kind, alt_m=alt, speed_ms=spd, photo_m=ph, wp=wp, plan_id=pid)
         if change:
             x, y, a = change(x, y, a)
@@ -68,4 +68,11 @@ try:
     raise AssertionError("expected DJI template error")
 except arcpy.ExecuteError as e:
     print("Mini 5 Pro without template ->", str(e)[:60], "...")
+# 3D capture: nadir crosshatch + oblique passes
+d3 = run(T.AreaMission(), crosshatch=True, oblique=True, oblique_pitch=-40.0, **dict(base, gsd=2.5))
+rows3 = arcpy.FCS[d3["out_waypoints"].value]["rows"]
+angles = sorted({r[-1] for r in rows3})
+assert angles == [-90, -40], angles
+assert [m for l, m in arcpy.MSGS if m.startswith("3D capture")]
+print("3D capture in ArcGIS: camera angles", angles)
 print("\nArcGIS edit round trip OK")

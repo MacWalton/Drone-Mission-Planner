@@ -28,7 +28,7 @@ import sys
 import arcpy
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-TOOLBOX_VERSION = "1.14.0"
+TOOLBOX_VERSION = "1.15.0"
 
 
 def _load_core():
@@ -813,6 +813,10 @@ class _MissionTool(object):
                           enabled=False),
                    _param("crosshatch", "Double grid (crosshatch) for 3D models", "GPBoolean",
                           value=False, category=cat),
+                   _param("oblique", "Oblique passes for 3D models (camera tilted, 4 directions, same mission)",
+                          "GPBoolean", value=False, category=cat),
+                   _param("oblique_pitch", "Oblique camera angle (deg, -90 = straight down; -45 typical)",
+                          "GPDouble", value=-45.0, category=cat, enabled=False),
                    _param("margin", "Extend coverage beyond boundary (m)", "GPDouble", value=0.0,
                           category=cat)]
         ps += [
@@ -952,6 +956,8 @@ class _MissionTool(object):
             pass
         if "heading_mode" in p:
             p["heading"].enabled = p["heading_mode"].valueAsText == "Manual"
+        if "oblique" in p:
+            p["oblique_pitch"].enabled = bool(p["oblique"].value)
         has_dem = p["dem"].value is not None or (p["auto_dem"].valueAsText or "No") != "No"
         p["terrain"].enabled = has_dem
         p["auto_dem"].enabled = p["dem"].value is None
@@ -1088,6 +1094,8 @@ class _MissionTool(object):
             mp.heading_mode = "manual" if hm == "Manual" else "wind" if hm.startswith("Align") else "auto"
             mp.heading_deg = float(_val(p, "heading", 0))
             mp.crosshatch = bool(_val(p, "crosshatch", False))
+            mp.oblique = bool(_val(p, "oblique", False))
+            mp.oblique_pitch_deg = float(_val(p, "oblique_pitch", -45.0))
             mp.margin_m = float(_val(p, "margin", 0))
 
         # ---- launch stations
@@ -1299,13 +1307,15 @@ class _MissionTool(object):
 
         path = _new_fc(gdb, prefix + "_waypoints", "POINT", sr,
                        [("flight", "LONG"), ("seq", "LONG"), ("kind", "TEXT"), ("alt_m", "DOUBLE"),
-                        ("speed_ms", "DOUBLE"), ("photo_m", "DOUBLE"), ("wp", "LONG"), ("plan_id", "TEXT")])
+                        ("speed_ms", "DOUBLE"), ("photo_m", "DOUBLE"), ("wp", "LONG"), ("plan_id", "TEXT"),
+                        ("camera_deg", "DOUBLE")])
         with arcpy.da.InsertCursor(path, ["SHAPE@XY", "flight", "seq", "kind", "alt_m", "speed_ms",
-                                          "photo_m", "wp", "plan_id"]) as cur:
+                                          "photo_m", "wp", "plan_id", "camera_deg"]) as cur:
             for f in m.flights:
+                pitches = exporters.camera_pitches(m, f.waypoints)
                 for i, w in enumerate(f.waypoints):
                     cur.insertRow([(w.x, w.y), f.index + 1, i, w.kind, round(w.alt, 1),
-                                   round(w.speed, 1), round(w.photo_dist, 1), i, plan_id])
+                                   round(w.speed, 1), round(w.photo_dist, 1), i, plan_id, round(pitches[i])])
         out["out_waypoints"] = path
 
         fps = m.photo_footprints() if individual else None

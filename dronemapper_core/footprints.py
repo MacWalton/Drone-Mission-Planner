@@ -17,7 +17,14 @@ from . import photogrammetry as P
 
 
 def photo_positions(mission):
-    """[(flight_index, x, y, heading_rad, alt_above_launch, z_ref)]"""
+    """[(flight_index, x, y, heading_rad, alt_above_launch, z_ref)]  (see photo_positions_pitch)"""
+    return [p[:6] for p in photo_positions_pitch(mission)]
+
+
+def photo_positions_pitch(mission):
+    """[(flight_index, x, y, heading_rad, alt_above_launch, z_ref, camera_pitch_deg)]"""
+    base = float(getattr(mission.params, "gimbal_pitch_deg", -90.0))
+    pitch = lambda w: base if getattr(w, "gimbal", None) is None else float(w.gimbal)
     out = []
     trig = mission.trigger_m
     stop = getattr(mission.params, "photo_trigger", "distance") == "stop"
@@ -30,7 +37,7 @@ def photo_positions(mission):
                     hd = math.atan2(nb.x - w.x, nb.y - w.y) if (nb.x, nb.y) != (w.x, w.y) else 0.0
                     if nb is wps[i - 1] and i + 1 >= len(wps):
                         hd += math.pi
-                    out.append((f.index, w.x, w.y, hd, w.alt, f.z_ref))
+                    out.append((f.index, w.x, w.y, hd, w.alt, f.z_ref, pitch(w)))
             continue
         carry = None                                    # distance to the next photo in this run
         for a, b in zip(wps[:-1], wps[1:]):
@@ -47,7 +54,7 @@ def photo_positions(mission):
             while d <= L + 1e-6:
                 t = d / L
                 out.append((f.index, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, hd,
-                            a.alt + (b.alt - a.alt) * t, f.z_ref))
+                            a.alt + (b.alt - a.alt) * t, f.z_ref, pitch(a)))
                 d += trig
             carry = d - L
     return out
@@ -61,7 +68,7 @@ def photo_footprints(mission, ground=None):
     cam = mission.drone.camera
     portrait = bool(getattr(mission.params, "portrait", False))
     out = []
-    for n, (fi, x, y, hd, alt, zref) in enumerate(photo_positions(mission)):
+    for n, (fi, x, y, hd, alt, zref, pt) in enumerate(photo_positions_pitch(mission)):
         agl = alt
         if ground is not None:
             try:
@@ -74,14 +81,38 @@ def photo_footprints(mission, ground=None):
         across, along = P.footprint(cam, agl, portrait)
         ux, uy = math.sin(hd), math.cos(hd)              # along track
         vx, vy = uy, -ux                                  # across track (right)
-        ha, hc = along / 2.0, across / 2.0
-        ring = [(x + ux * ha + vx * hc, y + uy * ha + vy * hc), (x + ux * ha - vx * hc, y + uy * ha - vy * hc),
-                (x - ux * ha - vx * hc, y - uy * ha - vy * hc), (x - ux * ha + vx * hc, y - uy * ha + vy * hc)]
+        if abs(pt + 90.0) > 10.0:                         # camera tilted forward: trapezoid ahead
+            ring, across, along, gsd = _oblique_ring(x, y, ux, uy, vx, vy, agl, across, along, pt, cam)
+        else:
+            ha, hc = along / 2.0, across / 2.0
+            ring = [(x + ux * ha + vx * hc, y + uy * ha + vy * hc), (x + ux * ha - vx * hc, y + uy * ha - vy * hc),
+                    (x - ux * ha - vx * hc, y - uy * ha - vy * hc), (x - ux * ha + vx * hc, y - uy * ha + vy * hc)]
+            gsd = P.gsd_from_height(cam, agl)
         ring.append(ring[0])
         out.append({"flight": fi + 1, "n": n + 1, "x": x, "y": y, "agl_m": agl,
-                    "gsd_cm": P.gsd_from_height(cam, agl), "across_m": across, "along_m": along,
+                    "gsd_cm": gsd, "across_m": across, "along_m": along, "pitch_deg": pt,
                     "heading_deg": math.degrees(hd) % 360.0, "ring": ring})
     return out
+
+
+def _oblique_ring(x, y, ux, uy, vx, vy, agl, across, along, pitch_deg, cam):
+    """Ground footprint of a camera tilted forward by pitch_deg (e.g. -45): a trapezoid ahead of the
+    aircraft, narrow at the near edge and wide at the far edge. The far edge is capped where the
+    view reaches 20 deg below the horizon - further out the ground is too oblique to be useful."""
+    dep = math.radians(min(89.0, max(5.0, abs(pitch_deg))))   # depression of the optical axis
+    half_v = math.atan2(along / 2.0, agl)                     # half field of view along track
+    half_h = math.atan2(across / 2.0, agl)                    # half field of view across track
+    near = min(math.radians(179.0), dep + half_v)
+    far = max(math.radians(20.0), dep - half_v)
+    d_near, d_far = agl / math.tan(near), agl / math.tan(far)
+    w_near = agl / math.sin(near) * math.tan(half_h)
+    w_far = agl / math.sin(far) * math.tan(half_h)
+    ring = [(x + ux * d_far + vx * w_far, y + uy * d_far + vy * w_far),
+            (x + ux * d_far - vx * w_far, y + uy * d_far - vy * w_far),
+            (x + ux * d_near - vx * w_near, y + uy * d_near - vy * w_near),
+            (x + ux * d_near + vx * w_near, y + uy * d_near + vy * w_near)]
+    slant = agl / math.sin(dep)                               # range to the centre of the image
+    return ring, 2.0 * slant * math.tan(half_h), d_far - d_near, P.gsd_from_height(cam, slant)
 
 
 def oblique(mission):
@@ -97,6 +128,9 @@ def coverage_extent(mission, ground=None, max_cells=1500000, fps=None):
     outline of straight lines has no stair steps), the covered cells are traced
     into closed rings (outer boundaries and holes) and simplified to the cell size."""
     fps = fps if fps is not None else photo_footprints(mission, ground)
+    nadir = [f for f in fps if f.get("pitch_deg", -90.0) <= -80.0]
+    if nadir and len(nadir) < len(fps):
+        fps = nadir                  # 3D capture: the mapped area is what the straight-down photos cover
     if not fps:
         return {"rings": [], "area_m2": 0.0, "photos": 0}
     ang = math.radians(getattr(mission, "heading_deg", 0.0) or 0.0)
