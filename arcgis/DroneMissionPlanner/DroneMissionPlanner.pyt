@@ -28,7 +28,7 @@ import sys
 import arcpy
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-TOOLBOX_VERSION = "1.15.0"
+TOOLBOX_VERSION = "1.16.0"
 
 
 def _load_core():
@@ -817,6 +817,15 @@ class _MissionTool(object):
                           "GPBoolean", value=False, category=cat),
                    _param("oblique_pitch", "Oblique camera angle (deg, -90 = straight down; -45 typical)",
                           "GPDouble", value=-45.0, category=cat, enabled=False),
+                   _param("orbit", "Orbits around the site for 3D (aircraft faces the centre)", "GPBoolean",
+                          value=False, category=cat),
+                   _param("orbit_rings", "Orbit circles (from the flying height down to the lowest)", "GPLong",
+                          value=2, category=cat, enabled=False),
+                   _param("orbit_low", "Lowest orbit height (height units, blank = half the flying height)",
+                          "GPDouble", "Optional", category=cat, enabled=False),
+                   _param("orbit_radius", "Orbit radius (m, blank = site radius + margin)", "GPDouble", "Optional",
+                          category=cat, enabled=False),
+                   _param("orbit_photos", "Photos per orbit circle", "GPLong", value=36, category=cat, enabled=False),
                    _param("margin", "Extend coverage beyond boundary (m)", "GPDouble", value=0.0,
                           category=cat)]
         ps += [
@@ -936,7 +945,7 @@ class _MissionTool(object):
             prev = getattr(self, "_last_unit", None)
             if prev and prev != u and p["height_units"].altered:
                 for n in ("height", "rth_height", "batt_height", "elev", "tclear", "tagl", "min_agl",
-                          "obstacle_default", "obstacle_margin", "obstacle_buffer"):
+                          "obstacle_default", "obstacle_margin", "obstacle_buffer", "orbit_low"):
                     if n in p and p[n].value is not None:
                         p[n].value = round(core.units.from_m(core.units.to_m(float(p[n].value), prev), u), 1)
             self._last_unit = u
@@ -958,6 +967,9 @@ class _MissionTool(object):
             p["heading"].enabled = p["heading_mode"].valueAsText == "Manual"
         if "oblique" in p:
             p["oblique_pitch"].enabled = bool(p["oblique"].value)
+        if "orbit" in p:
+            for n in ("orbit_rings", "orbit_low", "orbit_radius", "orbit_photos"):
+                p[n].enabled = bool(p["orbit"].value)
         has_dem = p["dem"].value is not None or (p["auto_dem"].valueAsText or "No") != "No"
         p["terrain"].enabled = has_dem
         p["auto_dem"].enabled = p["dem"].value is None
@@ -1096,6 +1108,11 @@ class _MissionTool(object):
             mp.crosshatch = bool(_val(p, "crosshatch", False))
             mp.oblique = bool(_val(p, "oblique", False))
             mp.oblique_pitch_deg = float(_val(p, "oblique_pitch", -45.0))
+            mp.orbit = bool(_val(p, "orbit", False))
+            mp.orbit_rings = int(_val(p, "orbit_rings", 2))
+            mp.orbit_low_m = _hm(p, "orbit_low")
+            mp.orbit_radius_m = float(_val(p, "orbit_radius")) if _val(p, "orbit_radius") else None
+            mp.orbit_photos = int(_val(p, "orbit_photos", 36))
             mp.margin_m = float(_val(p, "margin", 0))
 
         # ---- launch stations

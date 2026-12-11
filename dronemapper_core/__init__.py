@@ -14,7 +14,7 @@ from .logistics import LogisticsParams, build_schedule, clock
 from . import photogrammetry, geometry, exporters, uploader, logistics, dem, terrain, units, obstacles, basemap, footprints, daylight, airspace, editing
 from .obstacles import Obstacle, ObstacleSet
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 
 def utm_epsg(lon, lat):

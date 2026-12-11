@@ -25,6 +25,12 @@ def photo_positions_pitch(mission):
     """[(flight_index, x, y, heading_rad, alt_above_launch, z_ref, camera_pitch_deg)]"""
     base = float(getattr(mission.params, "gimbal_pitch_deg", -90.0))
     pitch = lambda w: base if getattr(w, "gimbal", None) is None else float(w.gimbal)
+
+    def facing(w, x, y, hd):            # orbits: the aircraft and camera face the centre
+        poi = getattr(w, "poi", None)
+        if poi is None or (abs(poi[0] - x) < 1e-6 and abs(poi[1] - y) < 1e-6):
+            return hd
+        return math.atan2(poi[0] - x, poi[1] - y)
     out = []
     trig = mission.trigger_m
     stop = getattr(mission.params, "photo_trigger", "distance") == "stop"
@@ -37,7 +43,7 @@ def photo_positions_pitch(mission):
                     hd = math.atan2(nb.x - w.x, nb.y - w.y) if (nb.x, nb.y) != (w.x, w.y) else 0.0
                     if nb is wps[i - 1] and i + 1 >= len(wps):
                         hd += math.pi
-                    out.append((f.index, w.x, w.y, hd, w.alt, f.z_ref, pitch(w)))
+                    out.append((f.index, w.x, w.y, facing(w, w.x, w.y, hd), w.alt, f.z_ref, pitch(w)))
             continue
         carry = None                                    # distance to the next photo in this run
         for a, b in zip(wps[:-1], wps[1:]):
@@ -50,12 +56,14 @@ def photo_positions_pitch(mission):
             if L <= 1e-9:
                 continue
             hd = math.atan2(b.x - a.x, b.y - a.y)
+            step = a.photo_dist or trig
             d = carry
             while d <= L + 1e-6:
                 t = d / L
-                out.append((f.index, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, hd,
+                px, py = a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t
+                out.append((f.index, px, py, facing(a, px, py, hd),
                             a.alt + (b.alt - a.alt) * t, f.z_ref, pitch(a)))
-                d += trig
+                d += step
             carry = d - L
     return out
 

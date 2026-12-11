@@ -1,13 +1,13 @@
-# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.15)
+# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.16)
 
 Plan drone mapping missions from a drawn polygon/line or an imported GIS/CAD file, tune them for wind,
 temperature, altitude and payload, plan the battery changes for big jobs and long linear features, and send
 the flights to the aircraft. One shared planning engine
 (`dronemapper_core`) drives both GIS front-ends, so both give identical missions.
 
-**Download v1.15.0:** [QGIS plugin](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.15.0/drone_mission_planner_qgis.zip) ·
-[ArcGIS Pro toolbox](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.15.0/DroneMissionPlanner_ArcGISPro.zip) ·
-[release notes](https://github.com/MacWalton/Drone-Mission-Planner/releases/tag/v1.15.0) · older versions on the
+**Download v1.16.0:** [QGIS plugin](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.16.0/drone_mission_planner_qgis.zip) ·
+[ArcGIS Pro toolbox](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.16.0/DroneMissionPlanner_ArcGISPro.zip) ·
+[release notes](https://github.com/MacWalton/Drone-Mission-Planner/releases/tag/v1.16.0) · older versions on the
 [Releases](https://github.com/MacWalton/Drone-Mission-Planner/releases) page. You can also build the zips yourself
 (see *Development*).
 
@@ -19,6 +19,15 @@ the flights to the aircraft. One shared planning engine
 Live MAVLink upload needs **pymavlink** (optional):
 - QGIS: open the *OSGeo4W Shell* → `python -m pip install pymavlink`, restart QGIS.
 - ArcGIS Pro: *Package Manager* → clone the default environment → add `pymavlink` (or `python -m pip install pymavlink` in the clone's Python Command Prompt).
+
+## What's new in v1.16
+
+- **Orbits for 3D capture.** Circles around the site at several heights, with the aircraft facing the centre.
+  Lower circles look more sideways, so they see facades; higher ones look more down. See
+  [3D capture](#3d-capture-nadir-crosshatch--oblique).
+- **Google Earth shows where and how each photo is taken.** Every photo sits at its flying height, with an
+  arrow for the camera direction and a line to where the camera looks. Double-click a photo to see its view;
+  view pyramids are in a folder you can tick to show.
 
 ## What's new in v1.15
 
@@ -325,6 +334,35 @@ For 3D models (photogrammetry meshes, digital twins, stockpiles, buildings), one
 
 Oblique passes roughly double the flying and the photos. For a quick 3D model of a small site, oblique passes
 alone (without the crosshatch) are often enough.
+
+**Orbits** (*Orbits around the site*) add circles around the site after the grids:
+- The circles are spaced evenly from the flying height down to the *lowest* height (default half the flying
+  height). The default is 2 circles; up to 6.
+- The radius defaults to the site's radius plus a margin.
+- *Photos per circle* defaults to 36 (every 10°).
+- The aircraft faces the centre of the site and the camera is tilted to look at it: atan(height / radius).
+  Lower circles look more sideways, seeing facades and overhangs; higher ones look more down, seeing roofs and
+  tops.
+- The speed on a circle is limited so the camera can keep up with the photo spacing.
+
+Every drone file turns the aircraft to face the centre:
+- DJI: a smooth heading per waypoint;
+- MAVLink: an ROI on the centre, cleared after the circles;
+- Litchi: heading plus POI per waypoint;
+- CSV: a `heading_deg` column.
+
+Orbits suit buildings, towers, tanks and other structures. Around a large site the camera can only look almost
+sideways, and the planner warns about this.
+
+**Google Earth view of the camera** (*Google Earth – flights, photo positions & footprints*):
+- each photo is placed at its **flying height** (a pin with a line down to the ground);
+- an **arrow** shows the direction the camera faces;
+- a **line** runs to where the middle of the image hits the ground;
+- a hidden folder has **view pyramids** to the four image corners;
+- each photo has a **KML camera**: double-click it to see roughly what the photo sees.
+
+With a DEM the file uses absolute heights (launch-station ground plus the height above it); without one,
+heights above the ground.
 
 ## Big jobs: battery changes & launch stations
 
@@ -719,6 +757,11 @@ dronemapper_core/
   footprints ahead of the aircraft with coarser GSD, coverage from the nadir photos; camera turns checked in DJI
   (both files and when written into a DJI Fly / Pilot 2 file), MAVLink, Litchi, CSV and Google Earth;
   multi-station and stop & shoot; editing keeps the angles; QGIS panel and ArcGIS tool driven.
+- v1.16: orbits – circle heights, radius and camera angle (aimed at the centre) checked, one waypoint per vertex,
+  every orbit photo facing the centre; DJI smooth headings (also into a DJI Fly / Pilot 2 file), MAVLink ROI set
+  and cleared, Litchi heading + POI, CSV heading; editing keeps the orbit centre. Google Earth: every photo's
+  height equals its flying height (relative, or absolute with a DEM), camera heading and tilt match the plan,
+  view lines end where the camera looks.
 - Still to be confirmed in the field: the live airspace download (FAA / openAIP with your key) and
   flying an exported mission on the aircraft.
 - Not yet flown on real aircraft: run a short test mission (or ArduPilot SITL) before production work.
@@ -733,7 +776,7 @@ tools/build.py             copies the engine into both plugins and writes dist/*
 tests/                     test scripts, a headless QGIS iface, an arcpy stand-in, sample DEM/CAD data
 docs/examples/             example mission reports (PDF) and field briefs (HTML)
 docs/screenshots/          README images (tools/make_*_screenshots.py)
-docs/releases/             release notes (v1.7.0 – v1.15.0)
+docs/releases/             release notes (v1.7.0 – v1.16.0)
 ```
 
 ```

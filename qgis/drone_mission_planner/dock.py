@@ -344,6 +344,29 @@ class MissionDock(QDockWidget):
         self.oblique.toggled.connect(self.oblique_pitch.setEnabled)
         row = QHBoxLayout(); row.addWidget(self.oblique, 3); row.addWidget(self.oblique_pitch, 1)
         f.addRow(row)
+        self.orbit = QCheckBox("Orbits around the site (3D)")
+        self.orbit.setToolTip(
+            "Adds circles around the site, flown after the grids: the aircraft faces the centre and the camera "
+            "is tilted to look at the middle of the site. Several circles at different heights give different "
+            "camera angles - the low ones see facades and overhangs, the high ones the roofs and tops.")
+        self.orbit_n = QSpinBox(); self.orbit_n.setRange(1, 6); self.orbit_n.setValue(2)
+        self.orbit_n.setToolTip("Number of circles, evenly spaced from the flying height down to the lowest height.")
+        self.orbit_low = dspin(0, 500, 0, 0, "m", 5)
+        self.orbit_low.setToolTip("Height of the lowest circle above the launch station (0 = half the flying height).")
+        self.orbit_r = dspin(0, 5000, 0, 0, "m", 10)
+        self.orbit_r.setToolTip("Circle radius from the centre of the site (0 = automatic: the site's radius plus a margin).")
+        self.orbit_ph = QSpinBox(); self.orbit_ph.setRange(8, 360); self.orbit_ph.setValue(36)
+        self.orbit_ph.setToolTip("Photos per circle (36 = every 10 degrees).")
+        self.orbit_box = QWidget()
+        og = QGridLayout(self.orbit_box); og.setContentsMargins(18, 0, 0, 0)
+        og.addWidget(QLabel("Circles"), 0, 0); og.addWidget(self.orbit_n, 0, 1)
+        og.addWidget(QLabel("Lowest"), 0, 2); og.addWidget(self.orbit_low, 0, 3)
+        og.addWidget(QLabel("Radius"), 1, 0); og.addWidget(self.orbit_r, 1, 1)
+        og.addWidget(QLabel("Photos/circle"), 1, 2); og.addWidget(self.orbit_ph, 1, 3)
+        self.orbit_box.setEnabled(False)
+        self.orbit.toggled.connect(self.orbit_box.setEnabled)
+        f.addRow(self.orbit)
+        f.addRow(self.orbit_box)
         self.margin = dspin(-200, 500, 0, 0, "m", 5)
         self.overshoot = dspin(0, 300, 10, 0, "m", 5)
         f.addRow("Extend coverage beyond boundary", self.margin)
@@ -663,7 +686,8 @@ class MissionDock(QDockWidget):
                         (self.batt_h, 0, 1500, "{u} above take-off"), (self.elev, -450, 6000, "{u} AMSL"),
                         (self.tclear, 5, 500, "{u} min"), (self.tagl, 10, 1000, "{u} AGL max"),
                         (self.min_agl, 0, 1500, "{u} above ground"), (self.obs_default, 0, 1000, "{u}"),
-                        (self.obs_margin, 0, 200, "{u} above top"), (self.obs_buffer, 0, 500, "{u} sideways")]
+                        (self.obs_margin, 0, 200, "{u} above top"), (self.obs_buffer, 0, 500, "{u} sideways"),
+                        (self.orbit_low, 0, 500, "{u}")]
         for w in (self.min_agl, self.obs_default, self.obs_margin, self.obs_buffer):
             w.valueChanged.connect(self._param_changed)
         self.obs_field.fieldChanged.connect(self._param_changed)
@@ -682,7 +706,7 @@ class MissionDock(QDockWidget):
 
         # live update wiring
         for w in (self.height, self.front, self.side, self.head, self.speed, self.margin,
-                  self.overshoot, self.pitch, self.oblique_pitch, self.wind, self.wdir, self.temp, self.elev,
+                  self.overshoot, self.pitch, self.oblique_pitch, self.orbit_low, self.orbit_r, self.wind, self.wdir, self.temp, self.elev,
                   self.reserve, self.health, self.left_w, self.right_w, self.sw, self.sh,
                   self.kp_from, self.kp_to, self.simplify, self.sec_len, self.kp_int, self.range_m,
                   self.charge_min, self.swap_min, self.setup_min, self.drive_kmh, self.reloc_min,
@@ -693,7 +717,9 @@ class MissionDock(QDockWidget):
             w.valueChanged.connect(self._param_changed)
         for w in (self.tclear, self.tagl):
             w.valueChanged.connect(self._param_changed)
-        for w in (self.crosshatch, self.oblique, self.portrait, self.split, self.terrain, self.speed_auto, self.tcheck,
+        for w in (self.orbit_n, self.orbit_ph):
+            w.valueChanged.connect(self._param_changed)
+        for w in (self.crosshatch, self.oblique, self.orbit, self.portrait, self.split, self.terrain, self.speed_auto, self.tcheck,
                   self.midline, self.leapfrog, self.rev_kp):
             w.toggled.connect(self._param_changed)
         self.start_t.timeChanged.connect(self._param_changed)
@@ -971,9 +997,10 @@ class MissionDock(QDockWidget):
         self.lin_box.setVisible(r)
         self.pick_lines_btn.setVisible(r)
         self.st_side.setEnabled(r)
-        for w in (self.head_mode, self.head, self.crosshatch, self.margin, self.oblique):
+        for w in (self.head_mode, self.head, self.crosshatch, self.margin, self.oblique, self.orbit):
             w.setEnabled(not r)
         self.oblique_pitch.setEnabled(not r and self.oblique.isChecked())
+        self.orbit_box.setEnabled(not r and self.orbit.isChecked())
         self._param_changed()
 
     def _load_drone(self, name):
@@ -1558,6 +1585,9 @@ class MissionDock(QDockWidget):
             crosshatch=self.crosshatch.isChecked(), margin_m=self.margin.value(),
             oblique=self.oblique.isChecked() and not self.is_route,
             oblique_pitch_deg=self.oblique_pitch.value(),
+            orbit=self.orbit.isChecked() and not self.is_route, orbit_rings=self.orbit_n.value(),
+            orbit_low_m=self._m(self.orbit_low) or None, orbit_radius_m=self.orbit_r.value() or None,
+            orbit_photos=self.orbit_ph.value(),
             overshoot_m=self.overshoot.value(),
             left_width_m=self.left_w.value(), right_width_m=self.right_w.value(),
             corridor_lines=self.corr_n.value() or None,

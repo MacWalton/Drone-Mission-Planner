@@ -75,4 +75,8 @@ angles = sorted({r[-1] for r in rows3})
 assert angles == [-90, -40], angles
 assert [m for l, m in arcpy.MSGS if m.startswith("3D capture")]
 print("3D capture in ArcGIS: camera angles", angles)
+d4 = run(T.AreaMission(), oblique=True, orbit=True, orbit_rings=3, orbit_photos=24, **dict(base, gsd=2.5))
+msg = " ".join(m for l, m in arcpy.MSGS if m.startswith("3D capture"))
+assert msg.count("circle") == 3, msg
+print("orbits in ArcGIS:", len(sorted({r[-1] for r in arcpy.FCS[d4["out_waypoints"].value]["rows"]})), "camera angles")
 print("\nArcGIS edit round trip OK")
