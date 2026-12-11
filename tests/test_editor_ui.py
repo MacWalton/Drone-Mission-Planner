@@ -132,5 +132,10 @@ assert d.oblique_pitch.isEnabled() and d.mission.passes and "3D capture" in d.re
 cams = {f["camera_deg"] for f in L.find(L.WAYPOINTS).getFeatures()}
 assert {-90.0, -50.0} <= cams, cams
 print("3D capture in QGIS:", [p_["label"] for p_ in d.mission.passes], sorted(cams))
+assert not d.orbit_box.isEnabled()
+d.orbit.setChecked(True); d.orbit_n.setValue(3); d.orbit_ph.setValue(24); pump(1500)
+orb = [p_ for p_ in d.mission.passes if p_["label"].startswith("orbit")]
+assert d.orbit_box.isEnabled() and len(orb) == 3 and "circle" in d.report.toPlainText()
+print("orbits in QGIS:", [(p_["label"], round(p_["height_m"]), round(p_["pitch_deg"])) for p_ in orb])
 print("\neditor UI OK")
 pl.unload()

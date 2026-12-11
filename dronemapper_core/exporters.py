@@ -64,6 +64,20 @@ def camera_pitches(mission, wps):
     return out
 
 
+def camera_yaws(wps):
+    """Heading the aircraft (and camera) must face at each waypoint, degrees from north (0-360), or
+    None where it simply faces along the route. Orbits face their centre."""
+    import math
+    out = []
+    for w in wps:
+        poi = getattr(w, "poi", None)
+        if poi is None or (abs(poi[0] - w.x) < 1e-6 and abs(poi[1] - w.y) < 1e-6):
+            out.append(None)
+        else:
+            out.append(math.degrees(math.atan2(poi[0] - w.x, poi[1] - w.y)) % 360.0)
+    return out
+
+
 def _flight_wps(mission, flight_index=None):
     if flight_index is None:
         return mission.waypoints
@@ -116,6 +130,8 @@ MAV_CMD_NAV_TAKEOFF = 22
 MAV_CMD_DO_CHANGE_SPEED = 178
 MAV_CMD_DO_SET_CAM_TRIGG_DIST = 206
 MAV_CMD_DO_MOUNT_CONTROL = 205
+MAV_CMD_DO_SET_ROI_LOCATION = 195
+MAV_CMD_DO_SET_ROI_NONE = 197
 FRAME_GLOBAL_REL_ALT = 3
 FRAME_MISSION = 2
 
@@ -135,8 +151,17 @@ def mavlink_items(mission, to_wgs84, flight_index=None):
     pitches = camera_pitches(mission, wps)
     cur_pitch = pitches[1] if len(pitches) > 1 else mission.params.gimbal_pitch_deg
     items.append((MAV_CMD_DO_MOUNT_CONTROL, FRAME_MISSION, cur_pitch, 0, 0, 0, 0, 0, 2))
+    cur_roi = None
     for k, w in enumerate(wps[1:-1], start=1):
         lon, lat = to_wgs84(w.x, w.y)
+        poi = getattr(w, "poi", None) if w.kind != "transit" else None
+        if poi != cur_roi:                            # orbits: face the centre of the site
+            if poi is None:
+                items.append((MAV_CMD_DO_SET_ROI_NONE, FRAME_MISSION, 0, 0, 0, 0, 0, 0, 0))
+            else:
+                plon, plat = to_wgs84(*poi)
+                items.append((MAV_CMD_DO_SET_ROI_LOCATION, FRAME_GLOBAL_REL_ALT, 0, 0, 0, 0, plat, plon, 0))
+            cur_roi = poi
         if abs(pitches[k] - cur_pitch) > 0.05:        # 3D capture: tilt the camera on the way to this line
             items.append((MAV_CMD_DO_MOUNT_CONTROL, FRAME_MISSION, pitches[k], 0, 0, 0, 0, 0, 2))
             cur_pitch = pitches[k]
@@ -150,6 +175,8 @@ def mavlink_items(mission, to_wgs84, flight_index=None):
             cur_trig = trig
     if cur_trig:
         items.append((MAV_CMD_DO_SET_CAM_TRIGG_DIST, FRAME_MISSION, 0, 0, 0, 0, 0, 0, 0))
+    if cur_roi is not None:
+        items.append((MAV_CMD_DO_SET_ROI_NONE, FRAME_MISSION, 0, 0, 0, 0, 0, 0, 0))
     # fly home at the planned return height, then land (an RTL command would use the
     # autopilot's own RTL altitude instead of the height set in the plan)
     land = wps[-1]
@@ -217,10 +244,10 @@ def stop_points(mission, wps):
     """For stop-and-shoot: replace every survey leg by one waypoint per photo
     position (shoot=True), keeping transits and line ends."""
     from .planner import Waypoint
-    trig = mission.trigger_m
     out = []
     for k, w in enumerate(wps):
         nxt = wps[k + 1] if k + 1 < len(wps) else None
+        trig = w.photo_dist or mission.trigger_m
         if w.photo_dist > 0 and nxt is not None:
             L = ((nxt.x - w.x) ** 2 + (nxt.y - w.y) ** 2) ** 0.5
             n = max(1, int(L // trig))
@@ -230,11 +257,11 @@ def stop_points(mission, wps):
                     break
                 out.append(Waypoint(w.x + (nxt.x - w.x) * t, w.y + (nxt.y - w.y) * t,
                                     w.alt + (nxt.alt - w.alt) * t, "photo", w.speed, 0.0, w.line_id,
-                                    w.flight, True, getattr(w, "gimbal", None)))
+                                    w.flight, True, getattr(w, "gimbal", None), getattr(w, "poi", None)))
         else:
             if out and out[-1].shoot and w.kind == "line_end" and not w.shoot:
                 w = Waypoint(w.x, w.y, w.alt, w.kind, w.speed, 0.0, w.line_id, w.flight, True,
-                             getattr(w, "gimbal", None))
+                             getattr(w, "gimbal", None), getattr(w, "poi", None))
             out.append(w)
     return out
 
@@ -251,6 +278,7 @@ def write_litchi_csv(mission, path, to_wgs84, flight_index=None, max_wp=99, **_)
     heading = mission.heading_deg
     pitches = camera_pitches(mission, wps)
     pitch_of = {id(w): p_ for w, p_ in zip(wps, pitches)}
+    yaw_of = {id(w): y_ for w, y_ in zip(wps, camera_yaws(wps))}
     chunks = [wps[i:i + max_wp] for i in range(0, len(wps), max_wp)] or [[]]
     files = []
     for c, chunk in enumerate(chunks):
@@ -261,8 +289,9 @@ def write_litchi_csv(mission, path, to_wgs84, flight_index=None, max_wp=99, **_)
             wr.writerow(LITCHI_HEADER)
             for w in chunk:
                 lon, lat = to_wgs84(w.x, w.y)
+                yaw = yaw_of[id(w)]
                 row = [round(lat, 8), round(lon, 8), round(max(w.alt, 2.0), 1),
-                       round(heading, 1), 0, 0, 2, round(pitch_of[id(w)], 1)]
+                       round(heading if yaw is None else yaw, 1), 0, 0, 2, round(pitch_of[id(w)], 1)]
                 if mode == "stop" and w.shoot:       # 0 = stay (ms), 1 = take photo
                     acts = [0, int(mission.params.stop_hover_s * 1000), 1, 0] + [-1, 0] * 13
                 else:
@@ -270,7 +299,12 @@ def write_litchi_csv(mission, path, to_wgs84, flight_index=None, max_wp=99, **_)
                 row += acts
                 t_iv = round(interval, 1) if (mode == "timed" and w.photo_dist > 0) else -1
                 d_iv = round(w.photo_dist, 1) if (mode == "distance" and w.photo_dist > 0) else -1
-                row += [1, round(w.speed, 1), 0, 0, 0, 0, t_iv, d_iv]
+                poi = getattr(w, "poi", None)
+                if poi is not None:
+                    plon, plat = to_wgs84(*poi)
+                    row += [1, round(w.speed, 1), round(plat, 8), round(plon, 8), 0, 0, t_iv, d_iv]
+                else:
+                    row += [1, round(w.speed, 1), 0, 0, 0, 0, t_iv, d_iv]
                 wr.writerow(row)
         files.append(p)
     return files
@@ -354,6 +388,28 @@ def dji_codes(mission, template=None):
     codes["ns"] = codes["ns"] or WPML_NS
     codes["image_format"] = codes["image_format"] or default_image_format(d)
     return codes
+
+
+def _dji_heading_xml(yaw):
+    """waypointHeadingParam: follow the route, or turn smoothly to a fixed heading (orbits)."""
+    if yaw is None:
+        return """
+        <wpml:waypointHeadingParam>
+          <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>
+          <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>
+          <wpml:waypointPoiPoint>0.000000,0.000000,0.000000</wpml:waypointPoiPoint>
+          <wpml:waypointHeadingAngleEnable>0</wpml:waypointHeadingAngleEnable>
+          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>
+        </wpml:waypointHeadingParam>"""
+    a = (yaw + 180.0) % 360.0 - 180.0                 # DJI: -180..180 from true north
+    return """
+        <wpml:waypointHeadingParam>
+          <wpml:waypointHeadingMode>smoothTransition</wpml:waypointHeadingMode>
+          <wpml:waypointHeadingAngle>%.1f</wpml:waypointHeadingAngle>
+          <wpml:waypointPoiPoint>0.000000,0.000000,0.000000</wpml:waypointPoiPoint>
+          <wpml:waypointHeadingAngleEnable>1</wpml:waypointHeadingAngleEnable>
+          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>
+        </wpml:waypointHeadingParam>""" % a
 
 
 def _mission_config(mission, finish_action, codes):
@@ -498,9 +554,11 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
         _write_from_template(mission, path, to_wgs84, flight_index, template, body, finish, actions)
         return
     pitches = camera_pitches(mission, body)
+    yaws = camera_yaws(body)
     tpl_pms, wl_pms = [], []
     for idx, w in enumerate(body):
         pitch = pitches[idx]
+        hp = _dji_heading_xml(yaws[idx])
         lon, lat = to_wgs84(w.x, w.y)
         spd = _dji_speed(mission, w.speed)
         act = actions.get(idx, "")
@@ -515,11 +573,12 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
         <wpml:useGlobalHeight>0</wpml:useGlobalHeight>
         <wpml:useGlobalSpeed>0</wpml:useGlobalSpeed>
         <wpml:waypointSpeed>{spd:.2f}</wpml:waypointSpeed>
-        <wpml:useGlobalHeadingParam>1</wpml:useGlobalHeadingParam>
+        <wpml:useGlobalHeadingParam>{ugh}</wpml:useGlobalHeadingParam>{hp_t}
         <wpml:useGlobalTurnParam>1</wpml:useGlobalTurnParam>
         <wpml:useStraightLine>1</wpml:useStraightLine>
         <wpml:gimbalPitchAngle>{pitch:.1f}</wpml:gimbalPitchAngle>{act}
-      </Placemark>""".format(lon=lon, lat=lat, i=idx, alt=w.alt, spd=spd, pitch=pitch, act=act))
+      </Placemark>""".format(lon=lon, lat=lat, i=idx, alt=w.alt, spd=spd, pitch=pitch, act=act,
+                             ugh=1 if yaws[idx] is None else 0, hp_t="" if yaws[idx] is None else hp))
         wl_pms.append("""
       <Placemark>
         <Point>
@@ -527,14 +586,7 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
         </Point>
         <wpml:index>{i}</wpml:index>
         <wpml:executeHeight>{alt:.2f}</wpml:executeHeight>
-        <wpml:waypointSpeed>{spd:.2f}</wpml:waypointSpeed>
-        <wpml:waypointHeadingParam>
-          <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>
-          <wpml:waypointHeadingAngle>0</wpml:waypointHeadingAngle>
-          <wpml:waypointPoiPoint>0.000000,0.000000,0.000000</wpml:waypointPoiPoint>
-          <wpml:waypointHeadingAngleEnable>0</wpml:waypointHeadingAngleEnable>
-          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>
-        </wpml:waypointHeadingParam>
+        <wpml:waypointSpeed>{spd:.2f}</wpml:waypointSpeed>{hp}
         <wpml:waypointTurnParam>
           <wpml:waypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:waypointTurnMode>
           <wpml:waypointTurnDampingDist>0</wpml:waypointTurnDampingDist>
@@ -544,7 +596,7 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
           <wpml:waypointGimbalPitchAngle>{pitch:.1f}</wpml:waypointGimbalPitchAngle>
           <wpml:waypointGimbalYawAngle>0</wpml:waypointGimbalYawAngle>
         </wpml:waypointGimbalHeadingParam>
-      </Placemark>""".format(lon=lon, lat=lat, i=idx, alt=w.alt, spd=spd, pitch=pitch, act=act))
+      </Placemark>""".format(lon=lon, lat=lat, i=idx, alt=w.alt, spd=spd, pitch=pitch, act=act, hp=hp))
 
     now = int(time.time() * 1000)
     cfg = _mission_config(mission, finish, codes)
@@ -637,11 +689,12 @@ def _route_spec(mission, to_wgs84, flight_index, body, finish, actions):
     hlon, hlat = to_wgs84(hx, hy)
     pts = []
     pitches = camera_pitches(mission, body)
+    yaws = camera_yaws(body)
     for i, w in enumerate(body):
         lon, lat = to_wgs84(w.x, w.y)
         xml = actions.get(i, "")
         acts = list(ET.fromstring('<r xmlns:wpml="%s">%s</r>' % (WPML_NS, xml))) if xml else []
-        pts.append((lon, lat, w.alt, _dji_speed(mission, w.speed), acts, pitches[i]))
+        pts.append((lon, lat, w.alt, _dji_speed(mission, w.speed), acts, pitches[i], yaws[i]))
     return {"points": pts, "auto_speed": _dji_speed(mission, mission.speed_ms), "height": mission.height_m,
             "finish": finish, "distance": f.distance_m, "duration": f.duration_s,
             "pitch": max(-90.0, min(35.0, float(mission.params.gimbal_pitch_deg))),
@@ -664,9 +717,12 @@ def route_spec_from_kmz(path):
     for pm in folder.findall(K + "Placemark"):
         lon, lat = [float(v) for v in pm.findtext(K + "Point/" + K + "coordinates").strip().split(",")[:2]]
         gp = pm.findtext(W + "waypointGimbalHeadingParam/" + W + "waypointGimbalPitchAngle")
+        hm = pm.findtext(W + "waypointHeadingParam/" + W + "waypointHeadingMode")
+        ha = pm.findtext(W + "waypointHeadingParam/" + W + "waypointHeadingAngle")
+        yaw = float(ha) % 360.0 if hm in ("smoothTransition", "fixed") and ha is not None else None
         pts.append((lon, lat, float(pm.findtext(W + "executeHeight") or 0),
                     float(pm.findtext(W + "waypointSpeed") or folder.findtext(W + "autoFlightSpeed") or 5),
-                    pm.findall(W + "actionGroup"), float(gp) if gp is not None else None))
+                    pm.findall(W + "actionGroup"), float(gp) if gp is not None else None, yaw))
     if not pts:
         raise DJIExportError("%s has no waypoints." % os.path.basename(path))
     pitch = pm.findtext(W + "waypointGimbalHeadingParam/" + W + "waypointGimbalPitchAngle")
@@ -756,6 +812,7 @@ def _write_into_template(path, template, spec):
         for idx, pt_ in enumerate(spec["points"]):
             lon, lat, alt, spd, acts = pt_[:5]
             pitch = pt_[5] if len(pt_) > 5 and pt_[5] is not None else spec["pitch"]
+            yaw = pt_[6] if len(pt_) > 6 else None
             pm = _copy.deepcopy(pattern)
             kids = list(pm)
             olds_g = pm.findall(W + "actionGroup")
@@ -781,6 +838,23 @@ def _write_into_template(path, template, spec):
                 gp = pm.find(W + "waypointGimbalHeadingParam/" + W + "waypointGimbalPitchAngle")
                 if gp is not None:
                     gp.text = "%.1f" % pitch
+            if yaw is not None:                        # orbit: turn to face the centre
+                if is_template:
+                    sub(pm, "useGlobalHeadingParam", "0", after="waypointSpeed")
+                hp_ = pm.find(W + "waypointHeadingParam")
+                if hp_ is None:
+                    hp_ = ET.Element(W + "waypointHeadingParam")
+                    anchor = pm.find(W + "useGlobalHeadingParam") if is_template else pm.find(W + "waypointSpeed")
+                    pos_ = list(pm).index(anchor) + 1 if anchor is not None else len(pm)
+                    pm.insert(pos_, hp_)
+                    kids = list(pm)
+                    if gat is not None:
+                        gat += 1
+                sub(hp_, "waypointHeadingMode", "smoothTransition")
+                sub(hp_, "waypointHeadingAngle", "%.1f" % ((yaw + 180.0) % 360.0 - 180.0))
+                sub(hp_, "waypointPoiPoint", "0.000000,0.000000,0.000000")
+                sub(hp_, "waypointHeadingAngleEnable", "1")
+                sub(hp_, "waypointHeadingPathMode", "followBadArc")
             if gat is None:
                 gh = pm.find(W + "waypointGimbalHeadingParam")
                 gat = list(pm).index(gh) if gh is not None else len(pm)
@@ -916,17 +990,36 @@ def write_kml(mission, path, to_wgs84, **_):
 
 GE_COLOURS = ["ff00ffff", "ffff8c1e", "ff3cb44b", "ff3030e6", "ffd8b2f0", "ff00a5ff", "ffffff00", "ffb469ff"]
 GE_MAX_FOOTPRINTS = 5000
+GE_MAX_VIEWS = 5000
 
 
-def write_google_earth(mission, path, to_wgs84, max_footprints=GE_MAX_FOOTPRINTS, **_):
+def write_google_earth(mission, path, to_wgs84, max_footprints=GE_MAX_FOOTPRINTS, max_views=GE_MAX_VIEWS, **_):
     """Google Earth file (.kmz) to look at the mission: boundary, mission footprint, each flight
-    coloured with its waypoints, every photo position (click one for its details) and the photo
-    footprints. For viewing - fly the drone files (DJI .kmz, .plan, Litchi ...), which take the
-    photos by distance or time and so don't list them."""
-    from .footprints import photo_footprints
+    coloured with its waypoints, every photo where the camera takes it - at its flying height, with
+    an arrow for the direction the camera faces, a line to where it looks and a KML camera
+    (double-click a photo to see the view) - plus the photo footprints and view pyramids.
+    For viewing - fly the drone files (DJI .kmz, .plan, Litchi ...), which take the photos by
+    distance or time and so don't list them.
+
+    Heights: with a DEM the file uses absolute heights (launch station ground + height above it);
+    without one, heights above the ground."""
+    from .footprints import photo_footprints, photo_positions_pitch
+    import math
     m = mission
     T = lambda s_: escape(str(s_))
     hu = getattr(m.params, "height_unit", "m")
+    dem = getattr(m, "ground", None)
+    amode = "absolute" if dem is not None else "relativeToGround"
+    zref_of = {f.index: (f.z_ref if dem is not None else 0.0) for f in m.flights}
+
+    def ground_z(x, y, fi):
+        if dem is None:
+            return 0.0
+        try:
+            g = dem(x, y)
+            return g if g is not None else zref_of.get(fi, 0.0)
+        except Exception:
+            return zref_of.get(fi, 0.0)
 
     def ll(x, y):
         lo, la = to_wgs84(x, y)
@@ -946,9 +1039,12 @@ def write_google_earth(mission, path, to_wgs84, max_footprints=GE_MAX_FOOTPRINTS
               'http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle></Style>']
     for k, c in enumerate(GE_COLOURS):
         styles.append('<Style id="f%d"><LineStyle><color>%s</color><width>3</width></LineStyle></Style>' % (k, c))
-        styles.append('<Style id="p%d"><IconStyle><color>%s</color><scale>0.45</scale><Icon><href>'
-                      'http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>'
-                      '<LabelStyle><scale>0</scale></LabelStyle></Style>' % (k, c))
+        styles.append('<Style id="p%d"><IconStyle><color>%s</color><scale>0.6</scale><Icon><href>'
+                      'http://maps.google.com/mapfiles/kml/shapes/track.png</href></Icon></IconStyle>'
+                      '<LabelStyle><scale>0</scale></LabelStyle>'
+                      '<LineStyle><color>66%s</color><width>1</width></LineStyle></Style>' % (k, c, c[2:]))
+        styles.append('<Style id="v%d"><LineStyle><color>aa%s</color><width>1</width></LineStyle></Style>'
+                      % (k, c[2:]))
         styles.append('<Style id="w%d"><IconStyle><color>%s</color><scale>0.6</scale><Icon><href>'
                       'http://maps.google.com/mapfiles/kml/shapes/triangle.png</href></Icon></IconStyle>'
                       '<LabelStyle><scale>0</scale></LabelStyle></Style>' % (k, c))
@@ -972,42 +1068,87 @@ def write_google_earth(mission, path, to_wgs84, max_footprints=GE_MAX_FOOTPRINTS
     fl = []
     for f in m.flights:
         k = f.index % len(GE_COLOURS)
-        line = " ".join("%s,%.2f" % (ll(w.x, w.y), w.alt) for w in f.waypoints)
+        zr = zref_of[f.index]
+        line = " ".join("%s,%.2f" % (ll(w.x, w.y), zr + w.alt) for w in f.waypoints)
         wps = "".join('<Placemark><name>%d</name><styleUrl>#w%d</styleUrl><description>Flight %d waypoint %d (%s)'
                       '&lt;br&gt;Height %s above the launch station&lt;br&gt;Speed %.1f m/s</description>'
-                      '<Point><altitudeMode>relativeToGround</altitudeMode><coordinates>%s,%.2f</coordinates>'
+                      '<Point><altitudeMode>%s</altitudeMode><coordinates>%s,%.2f</coordinates>'
                       '</Point></Placemark>' % (i, k, f.index + 1, i, T(w.kind), T(units.fmt(w.alt, hu, 1, True)),
-                                                w.speed, ll(w.x, w.y), w.alt)
+                                                w.speed, amode, ll(w.x, w.y), zr + w.alt)
                       for i, w in enumerate(f.waypoints))
         fl.append('<Folder><name>Flight %d – %.1f min, %d photos</name>'
                   '<Placemark><name>Flight %d route</name><styleUrl>#f%d</styleUrl><LineString>'
-                  '<altitudeMode>relativeToGround</altitudeMode><coordinates>%s</coordinates></LineString></Placemark>'
+                  '<altitudeMode>%s</altitudeMode><coordinates>%s</coordinates></LineString></Placemark>'
                   '<Folder><name>Waypoints</name><visibility>0</visibility>%s</Folder></Folder>'
-                  % (f.index + 1, f.duration_s / 60, f.photos, f.index + 1, k, line,
+                  % (f.index + 1, f.duration_s / 60, f.photos, f.index + 1, k, amode, line,
                      wps.replace("<Placemark>", "<Placemark><visibility>0</visibility>")))
     out.append('<Folder><name>Flights</name>%s</Folder>' % "".join(fl))
     fps = photo_footprints(m)
+    pos = photo_positions_pitch(m)                 # same order: (fi, x, y, heading_rad, alt, zref, pitch)
     by = {}
-    for p in fps:
+    for p, q in zip(fps, pos):
+        p = dict(p, alt=q[4], hd=q[3])
         by.setdefault(p["flight"], []).append(p)
-    ph = []
+    ph, views, pyr = [], [], []
     for fno in sorted(by):
         k = (fno - 1) % len(GE_COLOURS)
-        pts = []
+        pts, vls, pys = [], [], []
         for p in by[fno]:
             lo, la = to_wgs84(p["x"], p["y"])
-            pts.append('<Placemark><name>%d</name><styleUrl>#p%d</styleUrl><description>Photo %d, flight %d'
-                       '&lt;br&gt;%.7f, %.7f&lt;br&gt;%s above ground, camera %.0f deg, GSD %.2f cm'
-                       '&lt;br&gt;Footprint %.0f x %.0f m'
-                       '</description><Point><coordinates>%.8f,%.8f,0</coordinates></Point></Placemark>'
-                       % (p["n"], k, p["n"], fno, la, lo, T(units.fmt(p["agl_m"], hu, 0, True)),
-                          p.get("pitch_deg", -90.0), p["gsd_cm"], p["across_m"], p["along_m"], lo, la))
+            z = zref_of.get(fno - 1, 0.0) + p["alt"]
+            hdg = math.degrees(p["hd"]) % 360.0
+            pitch = p.get("pitch_deg", -90.0)
+            # where the middle of the image hits the ground
+            dep = math.radians(min(90.0, max(1.0, abs(pitch))))
+            reach = 0.0 if abs(pitch + 90.0) < 0.5 else min(p["agl_m"] / math.tan(dep), 6.0 * p["agl_m"])
+            gx, gy = p["x"] + math.sin(p["hd"]) * reach, p["y"] + math.cos(p["hd"]) * reach
+            glo, gla = to_wgs84(gx, gy)
+            gz = ground_z(gx, gy, fno - 1)
+            pts.append('<Placemark><name>%d</name><styleUrl>#p%d</styleUrl>'
+                       '<Style><IconStyle><heading>%.1f</heading></IconStyle></Style>'
+                       '<Camera><longitude>%.8f</longitude><latitude>%.8f</latitude><altitude>%.2f</altitude>'
+                       '<heading>%.1f</heading><tilt>%.1f</tilt><roll>0</roll><altitudeMode>%s</altitudeMode></Camera>'
+                       '<description>Photo %d, flight %d&lt;br&gt;%.7f, %.7f&lt;br&gt;Flying %s above the launch '
+                       'station, %s above the ground below the photo&lt;br&gt;Camera facing %.0f deg, tilted %.0f deg '
+                       '(-90 = straight down), GSD %.2f cm&lt;br&gt;Footprint %.0f x %.0f m&lt;br&gt;'
+                       'Double-click to see the camera view.</description>'
+                       '<Point><extrude>1</extrude><altitudeMode>%s</altitudeMode><coordinates>%.8f,%.8f,%.2f'
+                       '</coordinates></Point></Placemark>'
+                       % (p["n"], k, hdg, lo, la, z, hdg, 90.0 + pitch, amode,
+                          p["n"], fno, la, lo, T(units.fmt(p["alt"], hu, 0, True)),
+                          T(units.fmt(p["agl_m"], hu, 0, True)), hdg, pitch, p["gsd_cm"],
+                          p["across_m"], p["along_m"], amode, lo, la, z))
+            vls.append('<Placemark><name>%d</name><styleUrl>#v%d</styleUrl><LineString><altitudeMode>%s'
+                       '</altitudeMode><coordinates>%.8f,%.8f,%.2f %.8f,%.8f,%.2f</coordinates></LineString></Placemark>'
+                       % (p["n"], k, amode, lo, la, z, glo, gla, gz))
+            corners = []
+            for cx, cy in p["ring"][:4]:
+                clo, cla = to_wgs84(cx, cy)
+                corners.append("%.8f,%.8f,%.2f" % (clo, cla, ground_z(cx, cy, fno - 1)))
+            apex = "%.8f,%.8f,%.2f" % (lo, la, z)
+            pys.append('<Placemark><name>%d</name><visibility>0</visibility><styleUrl>#v%d</styleUrl><MultiGeometry>%s'
+                       '<LineString><altitudeMode>%s</altitudeMode><coordinates>%s %s</coordinates></LineString>'
+                       '</MultiGeometry></Placemark>'
+                       % (p["n"], k, "".join('<LineString><altitudeMode>%s</altitudeMode><coordinates>%s %s</coordinates>'
+                                             '</LineString>' % (amode, apex, c_) for c_ in corners),
+                          amode, " ".join(corners), corners[0]))
         ph.append('<Folder><name>Flight %d – %d photos</name>%s</Folder>' % (fno, len(by[fno]), "".join(pts)))
+        views.append('<Folder><name>Flight %d</name>%s</Folder>' % (fno, "".join(vls)))
+        pyr.append('<Folder><name>Flight %d</name><visibility>0</visibility>%s</Folder>' % (fno, "".join(pys)))
     trig = {"distance": "every %.1f m" % m.trigger_m, "timed": "camera timed shot",
             "stop": "stop & shoot"}.get(m.params.photo_trigger, "")
     out.append('<Folder><name>Photo positions (%d, %s)</name><description>Where the camera takes each photo '
-               'as planned. The drone files trigger the camera by distance or time, so they do not list these.'
+               'as planned, at the flying height. The arrow points the way the camera faces; double-click a photo '
+               'to see its view. The drone files trigger the camera by distance or time, so they do not list these.'
                '</description>%s</Folder>' % (len(fps), T(trig), "".join(ph)))
+    if fps and len(fps) <= max_views:
+        out.append('<Folder><name>Camera direction (line to the middle of each image)</name>%s</Folder>'
+                   % "".join(views))
+        out.append('<Folder><name>Camera view pyramids (tick to show)</name><visibility>0</visibility>%s</Folder>'
+                   % "".join(pyr))
+    elif fps:
+        out.append('<Folder><name>Camera direction lines not included (%d photos, limit %d)</name></Folder>'
+                   % (len(fps), max_views))
     if fps and len(fps) <= max_footprints:
         fpx = "".join('<Placemark><name>%d</name><visibility>0</visibility><styleUrl>#fp%d</styleUrl><Polygon>'
                       '<outerBoundaryIs><LinearRing><coordinates>%s</coordinates></LinearRing></outerBoundaryIs>'
@@ -1049,12 +1190,13 @@ def write_csv(mission, path, to_wgs84, flight_index=None, **_):
     with open(path, "w", newline="", encoding="utf-8") as fh:
         wr = csv.writer(fh)
         wr.writerow(["flight", "seq", "kind", "latitude", "longitude", "alt_rel_m",
-                     "speed_ms", "photo_dist_m", "camera_pitch_deg"])
+                     "speed_ms", "photo_dist_m", "camera_pitch_deg", "heading_deg"])
         wps = _flight_wps(mission, flight_index)
-        for i, (w, pt) in enumerate(zip(wps, camera_pitches(mission, wps))):
+        for i, (w, pt, yw) in enumerate(zip(wps, camera_pitches(mission, wps), camera_yaws(wps))):
             lon, lat = to_wgs84(w.x, w.y)
             wr.writerow([w.flight + 1, i, w.kind, "%.8f" % lat, "%.8f" % lon,
-                         "%.2f" % w.alt, "%.1f" % w.speed, "%.2f" % w.photo_dist, "%.0f" % pt])
+                         "%.2f" % w.alt, "%.1f" % w.speed, "%.2f" % w.photo_dist, "%.0f" % pt,
+                         "" if yw is None else "%.0f" % yw])
 
 
 # -------------------------------------------------------------- field brief

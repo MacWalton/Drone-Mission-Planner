@@ -28,7 +28,7 @@ for name, trig in (("DJI Matrice 350 RTK + P1", "distance"), ("DJI Mini 5 Pro", 
     pms = list(root.iter(K + "Placemark"))
     photos = [p for p in pms if (p.findtext(K + "styleUrl") or "").startswith("#p")]
     fps = [p for p in pms if (p.findtext(K + "styleUrl") or "").startswith("#fp")]
-    routes = [p for p in pms if p.find(K + "LineString") is not None]
+    routes = [p for p in pms if (p.findtext(K + "styleUrl") or "").startswith("#f") and p.find(K + "LineString") is not None]
     pos = m.photo_points()
     assert len(photos) == len(pos) == len(fps) > 0, (len(photos), len(pos), len(fps))
     assert len(routes) == len(m.flights)

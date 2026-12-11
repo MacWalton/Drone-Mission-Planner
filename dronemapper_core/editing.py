@@ -228,7 +228,8 @@ def build_flights(mission, rows, tol_m=0.05):
                 w = Waypoint(x, y, _num(r.get("alt"), prev.alt), r.get("kind") or "added",
                              _num(r.get("speed"), prev.speed or mission.speed_ms),
                              max(0.0, _num(r.get("photo_m"), prev.photo_dist if prev.kind != "line_end" else 0.0)),
-                             prev.line_id, f.index, gimbal=getattr(prev, "gimbal", None))
+                             prev.line_id, f.index, gimbal=getattr(prev, "gimbal", None),
+                             poi=getattr(prev, "poi", None))
                 added += 1
             new.append(w)
         deleted = len(orig) - len(used)

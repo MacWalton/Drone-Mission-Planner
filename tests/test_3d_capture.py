@@ -104,5 +104,5 @@ assert any(w.kind == "added" and w.gimbal == -45.0 for f in m.flights for w in f
 
 # Google Earth shows the angle per photo
 ge = os.path.join(out, "ge.kmz"); exporters.export(m, "google_earth", ge, to84)
-assert "camera -45 deg" in zipfile.ZipFile(ge).read("doc.kml").decode()
+assert "tilted -45 deg" in zipfile.ZipFile(ge).read("doc.kml").decode()
 print("3D capture OK")

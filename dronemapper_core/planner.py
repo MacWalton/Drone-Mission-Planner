@@ -28,6 +28,11 @@ class MissionParams:
     oblique: bool = False             # 3D capture: oblique passes in both grid directions, camera tilted
                                       # forward, lines flown both ways -> facades seen from 4 sides
     oblique_pitch_deg: float = -45.0  # camera angle on the oblique passes (-90 = straight down)
+    orbit: bool = False               # 3D capture: circles around the site, camera facing its centre
+    orbit_rings: int = 2              # number of circles, from the flying height down to orbit_low_m
+    orbit_low_m: Optional[float] = None    # height of the lowest circle (None = half the flying height)
+    orbit_radius_m: Optional[float] = None # None = site radius + a margin
+    orbit_photos: int = 36            # photos per circle (every 10 deg)
     margin_m: float = 0.0             # extend coverage beyond boundary
     overshoot_m: float = 10.0         # run-in / run-out at line ends
     # ---- route / linear feature
@@ -85,6 +90,7 @@ class Waypoint:
     flight: int = 0
     shoot: bool = False        # stop-and-shoot photo position (exports only)
     gimbal: Optional[float] = None   # camera pitch from here on (None = the mission's gimbal pitch)
+    poi: Optional[Tuple[float, float]] = None   # aircraft (and camera) faces this point (orbits)
 
 
 @dataclass
@@ -247,8 +253,13 @@ class Mission:
                                                           else "all photo footprints"),
             "Survey legs       : %d" % len(self.lines),
         ] + ([
-            "3D capture        : %s" % "; ".join("%s %.0f deg, camera %.0f deg" % (p_["label"], p_["heading_deg"],
-                                                                               p_["pitch_deg"]) for p_ in self.passes),
+            "3D capture        : %s" % "; ".join(
+                ("%s: circle r %s at %s, camera %.0f deg" % (p_["label"], U.fmt(p_["radius_m"], self.params.height_unit),
+                                                            U.fmt(p_["height_m"], self.params.height_unit),
+                                                            p_["pitch_deg"]))
+                if "radius_m" in p_ else
+                ("%s %.0f deg, camera %.0f deg" % (p_["label"], p_["heading_deg"], p_["pitch_deg"]))
+                for p_ in self.passes),
         ] if self.passes else []) + [
             "Total flight time : %dh %02dm" % (h, m),
             "Flights/batteries : %d   Launch stations: %d" % (len(self.flights), len(self.stations)),
@@ -441,6 +452,32 @@ def _concat_orders(parts):
     return out
 
 
+def orbit_rings(params, rings, height, drone=None):
+    """Circles around the site for 3D capture: [{height, radius, pitch, centre, edges, photo_m}].
+    The camera faces the centre of the site and is tilted to look at its middle; lower circles
+    look more sideways, higher ones more down."""
+    outer = [tuple(q) for q in rings[0]]
+    if outer[0] == outer[-1]:
+        outer = outer[:-1]
+    cx, cy = G.centroid(outer)
+    site_r = max(math.hypot(x - cx, y - cy) for x, y in outer)
+    radius = params.orbit_radius_m or (site_r + max(15.0, 0.2 * site_r))
+    n_r = max(1, min(6, int(params.orbit_rings or 1)))
+    low = params.orbit_low_m if params.orbit_low_m else 0.5 * height
+    low = max(5.0, min(low, height))
+    hs = [height] if n_r == 1 else [height - (height - low) * k / (n_r - 1) for k in range(n_r)]
+    n_ph = max(8, min(360, int(params.orbit_photos or 36)))
+    out = []
+    for h in hs:
+        pitch = -math.degrees(math.atan2(h, radius))
+        pitch = max(-80.0, min(-10.0, pitch))
+        pts = [(cx + radius * math.sin(2 * math.pi * k / n_ph), cy + radius * math.cos(2 * math.pi * k / n_ph))
+               for k in range(n_ph + 1)]                       # clockwise from north, closed
+        out.append({"height": h, "radius": radius, "pitch": pitch, "centre": (cx, cy),
+                    "edges": list(zip(pts[:-1], pts[1:])), "photo_m": 2 * math.pi * radius / n_ph})
+    return out
+
+
 def survey_passes(params, heading, height):
     """[(heading, gimbal pitch, run-in/out, label)] flown over an area.
     Oblique passes look forward along the lines; flying each line in both directions sees both sides,
@@ -623,6 +660,7 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
     centreline, c_off, sections = None, 0.0, []
 
     alt_orders = []                    # other candidate orderings to try
+    pass_meta = []                     # area 3D capture: per pass label / camera / height / orbit centre
     # ---- coverage lines
     if params.mission_type == ROUTE:
         lay = route_layout(params, drone, conditions, geometry)
@@ -662,7 +700,24 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
         warnings += w
         passes = survey_passes(params, heading, height)
         pass_lines = [G.scan_segments(rings, hd, spacing, ov, params.margin_m) for hd, _, ov, _ in passes]
-        if not params.oblique:             # nadir grid (+ crosshatch) planned as one block, as before
+        pass_meta = [{"label": lb, "pitch": pt, "height": None, "poi": None, "photo_m": None, "speed": None}
+                     for _, pt, _, lb in passes]
+        if params.orbit:
+            iv = cam.min_trigger_interval_s or 1.0
+            for k, o in enumerate(orbit_rings(params, rings, height, drone)):
+                passes.append((0.0, o["pitch"], 0.0, "orbit %d" % (k + 1)))
+                pass_lines.append([o["edges"]])
+                pass_meta.append({"label": "orbit %d" % (k + 1), "pitch": o["pitch"], "height": o["height"],
+                                  "poi": o["centre"], "photo_m": o["photo_m"], "radius": o["radius"],
+                                  "speed": min(speed, max(1.0, o["photo_m"] / iv))})
+        shallow = [m_ for m_ in pass_meta if m_.get("poi") and m_["pitch"] > -15.0]
+        if shallow:
+            warnings.append("Orbits: from %.0f m out the camera looks almost sideways (%s) - orbits suit buildings "
+                            "and structures. Draw the boundary around the structure, set a smaller orbit radius, "
+                            "or rely on the oblique passes for a large site."
+                            % (shallow[0]["radius"], ", ".join("%.0f deg" % m_["pitch"] for m_ in shallow)))
+        multi = params.oblique or params.orbit
+        if not multi:                      # nadir grid (+ crosshatch) planned as one block, as before
             pass_groups = [[ln for pl in pass_lines for ln in pl]]
         else:
             pass_groups = pass_lines
@@ -684,7 +739,7 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
         else:
             parts, pos = [], launch[0]
             for g_ in pass_groups:
-                if not params.oblique and len(pass_lines) > 1:    # nadir + crosshatch
+                if not multi and len(pass_lines) > 1:             # nadir + crosshatch
                     seg = _order_segments(pass_lines[0], pos)
                     seg += _order_segments(pass_lines[1], seg[-1][1] if seg else pos)
                 else:
@@ -693,7 +748,7 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
                 parts.append(o_)
                 pos = seg[-1][1] if seg else pos
             ordered = _concat_orders(parts)
-        if not params.oblique:
+        if not multi:
             ordered.passes = None          # one pitch for the whole mission
         seg_chain = [None] * len(ordered)
 
@@ -728,23 +783,35 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
     if not use_dem:
         station_z = {s: 0.0 for s in land_pts}
 
-    def alt_at(x, y, zref):
+    def alt_at(x, y, zref, h=None):
+        h = height if h is None else h
         if params.terrain_follow and use_dem:
             try:
-                return height + ground_elevation(x, y) - zref
+                return h + ground_elevation(x, y) - zref
             except Exception:
                 terrain_misses[0] += 1
-                return height
-        return height
+                return h
+        return h
+
+    cur_order = [None]
+
+    def pass_of(lid):
+        o = cur_order[0]
+        ps = getattr(o, "passes", None) if o is not None else None
+        return pass_meta[ps[lid]] if ps and 0 <= lid < len(ps) and pass_meta else None
 
     def seg_wps(a, b, lid, photo, zref, first_kind="line_start"):
+        pm_ = pass_of(lid)
+        h = pm_["height"] if pm_ and pm_.get("height") else None
+        v = pm_["speed"] if pm_ and pm_.get("speed") else speed
+        photo = pm_["photo_m"] if pm_ and pm_.get("photo_m") else photo
         pts = [a, b]
         if params.terrain_follow and use_dem:
             pts = G.densify(pts, params.terrain_step_m)
         out = []
         for i, p in enumerate(pts):
             kind = first_kind if i == 0 else ("line_end" if i == len(pts) - 1 else "line_mid")
-            out.append(Waypoint(p[0], p[1], alt_at(p[0], p[1], zref), kind, speed,
+            out.append(Waypoint(p[0], p[1], alt_at(p[0], p[1], zref, h), kind, v,
                                 photo if i < len(pts) - 1 else 0.0, lid))
         return out
 
@@ -941,8 +1008,8 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
     if params.photo_trigger == "stop":
         stop_s = params.stop_hover_s + 1.0 + 2.0 * speed / 2.5     # hover + shutter + brake/accelerate
 
-    def survey_cost(a, b):
-        tb, fb = leg_cost(a, b, speed)
+    def survey_cost(a, b, v=None):
+        tb, fb = leg_cost(a, b, v or speed)
         if stop_s:
             n = P.photos_for_length(G.dist(a, b), trig)
             tb += n * stop_s
@@ -1018,8 +1085,12 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
 
     prev_station = [None]
 
+    def _v(i):
+        return (pass_of(i) or {}).get("speed")
+
     def build(order_in):
         warnings = []
+        cur_order[0] = order_in
         prev_station[0] = None
         queue = list(order_in)
         flights = []
@@ -1044,13 +1115,22 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
                     def take(a, b, last_kind=None):
                         nonlocal t, frac, d, photos, pos
                         ta, fa = leg_cost(pos, a, ret_speed)
-                        tb, fb = survey_cost(a, b)
+                        tb, fb = survey_cost(a, b, _v(i))
                         t += ta + tb + turn_t
                         frac += fa + fb + turn_f
                         d += G.dist(pos, a) + G.dist(a, b)
-                        photos += P.photos_for_length(G.dist(a, b), trig)
+                        pm_ = pass_of(i)
+                        photos += P.photos_for_length(G.dist(a, b), (pm_ or {}).get("photo_m") or trig)
                         kind = "resume" if (i == start_i and resumed) else "line_start"
-                        wps.extend(seg_wps(a, b, i, trig, zref, kind))
+                        new_w = seg_wps(a, b, i, trig, zref, kind)
+                        prev_w = wps[-1] if wps else None
+                        if (pm_ and pm_.get("poi") and kind == "line_start" and prev_w is not None
+                                and prev_w.kind == "line_end" and prev_w.line_id == i - 1
+                                and pass_of(i - 1) is pm_
+                                and G.dist((prev_w.x, prev_w.y), a) < 0.01):
+                            prev_w.kind, prev_w.photo_dist = "line_mid", new_w[0].photo_dist   # orbit: one point per vertex
+                            new_w = new_w[1:]
+                        wps.extend(new_w)
                         pos = b
 
                     while i < len(queue):
@@ -1062,7 +1142,7 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
                         t_lim = range_t(a, b, st)
                         p_lim = lerp(a, b, t_lim)
                         fa = leg_cost(pos, a, ret_speed)[1]
-                        need = frac + fa + survey_cost(a, p_lim)[1] + turn_f + best_return(p_lim)[1] + desc_f
+                        need = frac + fa + survey_cost(a, p_lim, _v(i))[1] + turn_f + best_return(p_lim)[1] + desc_f
                         fits = (not params.split_batteries) or need <= cap
                         if fits and t_lim >= 1.0 - 1e-9:
                             take(a, b)
@@ -1076,7 +1156,7 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
                             for _ in range(30):
                                 mid = (lo + hi) / 2
                                 q = lerp(a, b, mid)
-                                if frac + fa + survey_cost(a, q)[1] + turn_f + best_return(q)[1] + desc_f <= cap:
+                                if frac + fa + survey_cost(a, q, _v(i))[1] + turn_f + best_return(q)[1] + desc_f <= cap:
                                     lo = mid
                                 else:
                                     hi = mid
@@ -1180,14 +1260,19 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
     warnings += w_build
     pass_info = []
     if params.mission_type != ROUTE and getattr(ordered, "passes", None):
-        pitch_of = [passes[k][1] for k in ordered.passes]
+        meta_of = [pass_meta[k] for k in ordered.passes]
         for f in flights:
             for w in f.waypoints:
-                if 0 <= w.line_id < len(pitch_of) and w.kind != "transit":
-                    w.gimbal = pitch_of[w.line_id]
+                if 0 <= w.line_id < len(meta_of) and w.kind != "transit":
+                    w.gimbal = meta_of[w.line_id]["pitch"]
+                    w.poi = meta_of[w.line_id]["poi"]
         for k, (hd, pt, ov, label) in enumerate(passes):
-            pass_info.append({"label": label, "heading_deg": hd % 360.0, "pitch_deg": pt,
-                              "segments": sum(1 for x in ordered.passes if x == k)})
+            mk = pass_meta[k]
+            info = {"label": label, "heading_deg": hd % 360.0, "pitch_deg": pt,
+                    "segments": sum(1 for x in ordered.passes if x == k)}
+            if mk.get("poi"):
+                info.update(height_m=mk["height"], radius_m=mk["radius"], photo_m=mk["photo_m"])
+            pass_info.append(info)
 
     # ---- warnings
     if obs:
