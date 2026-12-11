@@ -123,5 +123,14 @@ d.fmt_cb.setCurrentIndex(d.fmt_cb.findData("dji_kmz"))
 d.export(); pump(300)
 assert "template" in seen.get("w", "") and not os.listdir(out), seen
 print("Mini 5 Pro without template ->", seen["w"][:70], "...")
+# ---- 3D capture option
+d.review_cb.setChecked(False)
+d.drone_cb.setCurrentText("DJI Matrice 4E"); pump(800)
+assert not d.oblique_pitch.isEnabled()
+d.crosshatch.setChecked(True); d.oblique.setChecked(True); d.oblique_pitch.setValue(-50); pump(1500)
+assert d.oblique_pitch.isEnabled() and d.mission.passes and "3D capture" in d.report.toPlainText()
+cams = {f["camera_deg"] for f in L.find(L.WAYPOINTS).getFeatures()}
+assert {-90.0, -50.0} <= cams, cams
+print("3D capture in QGIS:", [p_["label"] for p_ in d.mission.passes], sorted(cams))
 print("\neditor UI OK")
 pl.unload()

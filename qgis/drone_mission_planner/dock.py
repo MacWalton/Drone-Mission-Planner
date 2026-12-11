@@ -331,6 +331,19 @@ class MissionDock(QDockWidget):
         f.addRow("Speed", row)
         self.crosshatch = QCheckBox("Double grid (crosshatch) for 3D models")
         f.addRow(self.crosshatch)
+        self.oblique = QCheckBox("Oblique passes for 3D models (camera tilted, 4 directions)")
+        self.oblique.setToolTip(
+            "3D capture in one mission: after the straight-down grid (and crosshatch), the same lines are flown "
+            "again in both directions with the camera tilted forward, so building facades, walls, stockpile sides "
+            "and trees are photographed from all four sides. Oblique lines are extended past the boundary so the "
+            "edges are seen from outside. Every drone file turns the camera at the start of each pass.")
+        self.oblique_pitch = dspin(-80, -20, -45, 0, "°", 5)
+        self.oblique_pitch.setToolTip("Camera angle on the oblique passes: -45° is typical; -30° sees more of "
+                                      "tall facades, -60° stays closer to the aircraft.")
+        self.oblique_pitch.setEnabled(False)
+        self.oblique.toggled.connect(self.oblique_pitch.setEnabled)
+        row = QHBoxLayout(); row.addWidget(self.oblique, 3); row.addWidget(self.oblique_pitch, 1)
+        f.addRow(row)
         self.margin = dspin(-200, 500, 0, 0, "m", 5)
         self.overshoot = dspin(0, 300, 10, 0, "m", 5)
         f.addRow("Extend coverage beyond boundary", self.margin)
@@ -669,7 +682,7 @@ class MissionDock(QDockWidget):
 
         # live update wiring
         for w in (self.height, self.front, self.side, self.head, self.speed, self.margin,
-                  self.overshoot, self.pitch, self.wind, self.wdir, self.temp, self.elev,
+                  self.overshoot, self.pitch, self.oblique_pitch, self.wind, self.wdir, self.temp, self.elev,
                   self.reserve, self.health, self.left_w, self.right_w, self.sw, self.sh,
                   self.kp_from, self.kp_to, self.simplify, self.sec_len, self.kp_int, self.range_m,
                   self.charge_min, self.swap_min, self.setup_min, self.drive_kmh, self.reloc_min,
@@ -680,7 +693,7 @@ class MissionDock(QDockWidget):
             w.valueChanged.connect(self._param_changed)
         for w in (self.tclear, self.tagl):
             w.valueChanged.connect(self._param_changed)
-        for w in (self.crosshatch, self.portrait, self.split, self.terrain, self.speed_auto, self.tcheck,
+        for w in (self.crosshatch, self.oblique, self.portrait, self.split, self.terrain, self.speed_auto, self.tcheck,
                   self.midline, self.leapfrog, self.rev_kp):
             w.toggled.connect(self._param_changed)
         self.start_t.timeChanged.connect(self._param_changed)
@@ -958,8 +971,9 @@ class MissionDock(QDockWidget):
         self.lin_box.setVisible(r)
         self.pick_lines_btn.setVisible(r)
         self.st_side.setEnabled(r)
-        for w in (self.head_mode, self.head, self.crosshatch, self.margin):
+        for w in (self.head_mode, self.head, self.crosshatch, self.margin, self.oblique):
             w.setEnabled(not r)
+        self.oblique_pitch.setEnabled(not r and self.oblique.isChecked())
         self._param_changed()
 
     def _load_drone(self, name):
@@ -1542,6 +1556,8 @@ class MissionDock(QDockWidget):
             front_overlap_pct=self.front.value(), side_overlap_pct=self.side.value(),
             heading_deg=self.head.value(), heading_mode=mode,
             crosshatch=self.crosshatch.isChecked(), margin_m=self.margin.value(),
+            oblique=self.oblique.isChecked() and not self.is_route,
+            oblique_pitch_deg=self.oblique_pitch.value(),
             overshoot_m=self.overshoot.value(),
             left_width_m=self.left_w.value(), right_width_m=self.right_w.value(),
             corridor_lines=self.corr_n.value() or None,
@@ -1715,10 +1731,11 @@ class MissionDock(QDockWidget):
         L.add(out[L.ROUTES], rows)
         wps = []
         for f in m.flights:
+            pitches = [round(v, 0) for v in core.exporters.camera_pitches(m, f.waypoints)]
             for i, w in enumerate(f.waypoints):
                 wps.append((QgsGeometry.fromPointXY(QgsPointXY(w.x, w.y)),
                             [f.index + 1, i, w.kind, round(w.alt, 1), round(w.speed, 1),
-                             round(w.photo_dist, 1), i]))
+                             round(w.photo_dist, 1), i, pitches[i]]))
         L.add(out[L.WAYPOINTS], wps)
         cov = m.coverage
         cl = L.coverage_layer(crs)

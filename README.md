@@ -1,13 +1,13 @@
-# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.14)
+# Drone Mission Planner — QGIS plugin & ArcGIS Pro toolbox  (v1.15)
 
 Plan drone mapping missions from a drawn polygon/line or an imported GIS/CAD file, tune them for wind,
 temperature, altitude and payload, plan the battery changes for big jobs and long linear features, and send
 the flights to the aircraft. One shared planning engine
 (`dronemapper_core`) drives both GIS front-ends, so both give identical missions.
 
-**Download v1.14.0:** [QGIS plugin](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.14.0/drone_mission_planner_qgis.zip) ·
-[ArcGIS Pro toolbox](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.14.0/DroneMissionPlanner_ArcGISPro.zip) ·
-[release notes](https://github.com/MacWalton/Drone-Mission-Planner/releases/tag/v1.14.0) · older versions on the
+**Download v1.15.0:** [QGIS plugin](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.15.0/drone_mission_planner_qgis.zip) ·
+[ArcGIS Pro toolbox](https://github.com/MacWalton/Drone-Mission-Planner/releases/download/v1.15.0/DroneMissionPlanner_ArcGISPro.zip) ·
+[release notes](https://github.com/MacWalton/Drone-Mission-Planner/releases/tag/v1.15.0) · older versions on the
 [Releases](https://github.com/MacWalton/Drone-Mission-Planner/releases) page. You can also build the zips yourself
 (see *Development*).
 
@@ -19,6 +19,17 @@ the flights to the aircraft. One shared planning engine
 Live MAVLink upload needs **pymavlink** (optional):
 - QGIS: open the *OSGeo4W Shell* → `python -m pip install pymavlink`, restart QGIS.
 - ArcGIS Pro: *Package Manager* → clone the default environment → add `pymavlink` (or `python -m pip install pymavlink` in the clone's Python Command Prompt).
+
+## What's new in v1.15
+
+- **3D capture in one mission: nadir crosshatch + oblique.** Tick *Double grid (crosshatch)* and *Oblique passes*
+  and one mission flies:
+  1. the straight-down grid;
+  2. the crosshatch grid at 90°;
+  3. both grid directions again with the camera tilted forward (−45° by default), lines flown both ways.
+
+  Building facades, walls, stockpile sides and trees are photographed from all four sides. See
+  [3D capture](#3d-capture-nadir-crosshatch--oblique).
 
 ## What's new in v1.14
 
@@ -279,6 +290,41 @@ With a DEM, a flat-height plan over rising ground: footprints shrink and the GSD
 styled by `gsd_cm`).
 
 ![Image footprints over terrain](docs/screenshots/qgis_footprints_terrain.png)
+
+## 3D capture (nadir crosshatch + oblique)
+
+For 3D models (photogrammetry meshes, digital twins, stockpiles, buildings), one area mission can combine:
+
+| Pass | Lines | Camera |
+|---|---|---|
+| Nadir | the line heading | straight down (gimbal pitch, normally −90°) |
+| Nadir crosshatch (*Double grid*) | heading + 90° | straight down |
+| Oblique (*Oblique passes*) | the line heading, flown both ways | tilted forward (−45° default; −20° to −80°) |
+| Oblique crosshatch | heading + 90°, flown both ways | tilted forward |
+
+- The camera looks ahead along each line, and neighbouring lines are flown in opposite directions. So the two
+  oblique passes photograph every facade from the north, south, east and west, relative to the lines.
+- Oblique lines are extended past the boundary by about the flying height divided by tan(camera angle) (one
+  flying height at −45°), so facades on the edge of the site are seen from outside it.
+- The passes are flown in order, with battery changes and launch stations running across them as usual. The
+  flight-time, battery and photo estimates include every pass.
+- Every drone file turns the camera at the start of each pass:
+  - DJI Pilot 2 and DJI Fly: a gimbal-rotate action, plus the angle on every waypoint;
+  - MAVLink: a mount-control command;
+  - Litchi: the gimbal pitch column;
+  - CSV: a `camera_pitch_deg` column.
+
+  The aircraft faces along the line, so the camera points forward.
+- Oblique photo footprints are drawn as trapezoids ahead of the aircraft. GSD at the image centre is coarser
+  than nadir: 1/sin(angle), about 1.4× at −45°. The *Image coverage* in the report is the area the
+  straight-down photos cover.
+- The *Waypoints* layer (QGIS) and `_waypoints` output (ArcGIS) have a `camera_deg` field. The Google Earth
+  export shows the camera angle of each photo.
+- QGIS: *Flight parameters ▸ Double grid (crosshatch)* and *Oblique passes* with the camera angle. ArcGIS Pro:
+  *Double grid (crosshatch)*, *Oblique passes* and *Oblique camera angle*. Area missions only.
+
+Oblique passes roughly double the flying and the photos. For a quick 3D model of a small site, oblique passes
+alone (without the crosshatch) are often enough.
 
 ## Big jobs: battery changes & launch stations
 
@@ -669,6 +715,10 @@ dronemapper_core/
 - v1.14: Google Earth export – one photo position and footprint per planned photo (distance, timed and stop &
   shoot), positions identical to the planner's, footprints left out above the limit, edited missions exported as
   edited; XML parsed and plotted to check the layout.
+- v1.15: 3D capture – four passes in order, oblique lines extended by one flying height at −45°, oblique
+  footprints ahead of the aircraft with coarser GSD, coverage from the nadir photos; camera turns checked in DJI
+  (both files and when written into a DJI Fly / Pilot 2 file), MAVLink, Litchi, CSV and Google Earth;
+  multi-station and stop & shoot; editing keeps the angles; QGIS panel and ArcGIS tool driven.
 - Still to be confirmed in the field: the live airspace download (FAA / openAIP with your key) and
   flying an exported mission on the aircraft.
 - Not yet flown on real aircraft: run a short test mission (or ArduPilot SITL) before production work.
@@ -683,7 +733,7 @@ tools/build.py             copies the engine into both plugins and writes dist/*
 tests/                     test scripts, a headless QGIS iface, an arcpy stand-in, sample DEM/CAD data
 docs/examples/             example mission reports (PDF) and field briefs (HTML)
 docs/screenshots/          README images (tools/make_*_screenshots.py)
-docs/releases/             release notes (v1.7.0 – v1.14.0)
+docs/releases/             release notes (v1.7.0 – v1.15.0)
 ```
 
 ```

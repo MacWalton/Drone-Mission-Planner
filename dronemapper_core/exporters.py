@@ -49,6 +49,21 @@ DEFAULT_FORMAT_FOR_PLATFORM = {
 }
 
 
+def camera_pitches(mission, wps):
+    """Camera pitch at each waypoint of a route (3D capture changes it between passes)."""
+    cur = float(mission.params.gimbal_pitch_deg)
+    first = next((w.gimbal for w in wps if getattr(w, "gimbal", None) is not None), None)
+    if first is not None:
+        cur = float(first)
+    out = []
+    for w in wps:
+        g = getattr(w, "gimbal", None)
+        if g is not None:
+            cur = float(g)
+        out.append(max(-90.0, min(35.0, cur)))
+    return out
+
+
 def _flight_wps(mission, flight_index=None):
     if flight_index is None:
         return mission.waypoints
@@ -117,10 +132,14 @@ def mavlink_items(mission, to_wgs84, flight_index=None):
     items.append((MAV_CMD_NAV_TAKEOFF, FRAME_GLOBAL_REL_ALT,
                   (15.0 if mission.drone.fixed_wing else 0.0), 0, 0, float("nan"), lat, lon, first_alt))
     items.append((MAV_CMD_DO_CHANGE_SPEED, FRAME_MISSION, 1, mission.speed_ms, -1, 0, 0, 0, 0))
-    items.append((MAV_CMD_DO_MOUNT_CONTROL, FRAME_MISSION, mission.params.gimbal_pitch_deg,
-                  0, 0, 0, 0, 0, 2))
-    for w in wps[1:-1]:
+    pitches = camera_pitches(mission, wps)
+    cur_pitch = pitches[1] if len(pitches) > 1 else mission.params.gimbal_pitch_deg
+    items.append((MAV_CMD_DO_MOUNT_CONTROL, FRAME_MISSION, cur_pitch, 0, 0, 0, 0, 0, 2))
+    for k, w in enumerate(wps[1:-1], start=1):
         lon, lat = to_wgs84(w.x, w.y)
+        if abs(pitches[k] - cur_pitch) > 0.05:        # 3D capture: tilt the camera on the way to this line
+            items.append((MAV_CMD_DO_MOUNT_CONTROL, FRAME_MISSION, pitches[k], 0, 0, 0, 0, 0, 2))
+            cur_pitch = pitches[k]
         items.append((MAV_CMD_NAV_WAYPOINT, FRAME_GLOBAL_REL_ALT, 0, 0, 0, float("nan"), lat, lon, w.alt))
         trig = w.photo_dist if w.kind != "line_end" else 0.0
         if w.kind == "line_end":
@@ -211,10 +230,11 @@ def stop_points(mission, wps):
                     break
                 out.append(Waypoint(w.x + (nxt.x - w.x) * t, w.y + (nxt.y - w.y) * t,
                                     w.alt + (nxt.alt - w.alt) * t, "photo", w.speed, 0.0, w.line_id,
-                                    w.flight, True))
+                                    w.flight, True, getattr(w, "gimbal", None)))
         else:
             if out and out[-1].shoot and w.kind == "line_end" and not w.shoot:
-                w = Waypoint(w.x, w.y, w.alt, w.kind, w.speed, 0.0, w.line_id, w.flight, True)
+                w = Waypoint(w.x, w.y, w.alt, w.kind, w.speed, 0.0, w.line_id, w.flight, True,
+                             getattr(w, "gimbal", None))
             out.append(w)
     return out
 
@@ -229,6 +249,8 @@ def write_litchi_csv(mission, path, to_wgs84, flight_index=None, max_wp=99, **_)
         wps = stop_points(mission, wps)
     interval = mission.drone.camera.min_trigger_interval_s
     heading = mission.heading_deg
+    pitches = camera_pitches(mission, wps)
+    pitch_of = {id(w): p_ for w, p_ in zip(wps, pitches)}
     chunks = [wps[i:i + max_wp] for i in range(0, len(wps), max_wp)] or [[]]
     files = []
     for c, chunk in enumerate(chunks):
@@ -240,7 +262,7 @@ def write_litchi_csv(mission, path, to_wgs84, flight_index=None, max_wp=99, **_)
             for w in chunk:
                 lon, lat = to_wgs84(w.x, w.y)
                 row = [round(lat, 8), round(lon, 8), round(max(w.alt, 2.0), 1),
-                       round(heading, 1), 0, 0, 2, mission.params.gimbal_pitch_deg]
+                       round(heading, 1), 0, 0, 2, round(pitch_of[id(w)], 1)]
                 if mode == "stop" and w.shoot:       # 0 = stay (ms), 1 = take photo
                     acts = [0, int(mission.params.stop_hover_s * 1000), 1, 0] + [-1, 0] * 13
                 else:
@@ -369,7 +391,7 @@ def _dji_actions(mission, body, mode):
         groups[i] = groups.get(i, "") + xml.replace("{G}", str(gid[0]))
         gid[0] += 1
 
-    pitch = max(-90.0, min(35.0, float(mission.params.gimbal_pitch_deg)))
+    pitches = camera_pitches(mission, body)
     photo = """
           <wpml:action>
             <wpml:actionId>{A}</wpml:actionId>
@@ -380,7 +402,8 @@ def _dji_actions(mission, body, mode):
             </wpml:actionActuatorFuncParam>
           </wpml:action>"""
     for i, w in enumerate(body):
-        if i == 0:
+        pitch = pitches[i]
+        if i == 0 or abs(pitches[i] - pitches[i - 1]) > 0.05:
             add(i, """
         <wpml:actionGroup>
           <wpml:actionGroupId>{G}</wpml:actionGroupId>
@@ -474,9 +497,10 @@ def write_dji_kmz(mission, path, to_wgs84, flight_index=None, template=None, **_
         # the app's own file is the pattern: keep everything it wrote, swap in our route
         _write_from_template(mission, path, to_wgs84, flight_index, template, body, finish, actions)
         return
-    pitch = max(-90.0, min(35.0, float(mission.params.gimbal_pitch_deg)))
+    pitches = camera_pitches(mission, body)
     tpl_pms, wl_pms = [], []
     for idx, w in enumerate(body):
+        pitch = pitches[idx]
         lon, lat = to_wgs84(w.x, w.y)
         spd = _dji_speed(mission, w.speed)
         act = actions.get(idx, "")
@@ -612,11 +636,12 @@ def _route_spec(mission, to_wgs84, flight_index, body, finish, actions):
     hx, hy, halt = home_of(mission, flight_index)
     hlon, hlat = to_wgs84(hx, hy)
     pts = []
+    pitches = camera_pitches(mission, body)
     for i, w in enumerate(body):
         lon, lat = to_wgs84(w.x, w.y)
         xml = actions.get(i, "")
         acts = list(ET.fromstring('<r xmlns:wpml="%s">%s</r>' % (WPML_NS, xml))) if xml else []
-        pts.append((lon, lat, w.alt, _dji_speed(mission, w.speed), acts))
+        pts.append((lon, lat, w.alt, _dji_speed(mission, w.speed), acts, pitches[i]))
     return {"points": pts, "auto_speed": _dji_speed(mission, mission.speed_ms), "height": mission.height_m,
             "finish": finish, "distance": f.distance_m, "duration": f.duration_s,
             "pitch": max(-90.0, min(35.0, float(mission.params.gimbal_pitch_deg))),
@@ -638,9 +663,10 @@ def route_spec_from_kmz(path):
     pts = []
     for pm in folder.findall(K + "Placemark"):
         lon, lat = [float(v) for v in pm.findtext(K + "Point/" + K + "coordinates").strip().split(",")[:2]]
+        gp = pm.findtext(W + "waypointGimbalHeadingParam/" + W + "waypointGimbalPitchAngle")
         pts.append((lon, lat, float(pm.findtext(W + "executeHeight") or 0),
                     float(pm.findtext(W + "waypointSpeed") or folder.findtext(W + "autoFlightSpeed") or 5),
-                    pm.findall(W + "actionGroup")))
+                    pm.findall(W + "actionGroup"), float(gp) if gp is not None else None))
     if not pts:
         raise DJIExportError("%s has no waypoints." % os.path.basename(path))
     pitch = pm.findtext(W + "waypointGimbalHeadingParam/" + W + "waypointGimbalPitchAngle")
@@ -671,8 +697,6 @@ def _write_into_template(path, template, spec):
     ET.register_namespace("", KML)
     ET.register_namespace("wpml", ns)
     K, W = "{%s}" % KML, "{%s}" % ns
-    pitch = spec["pitch"]
-
     def retag(e):
         """Copy of an action element with its wpml tags in the template's namespace version."""
         e = _copy.deepcopy(e)
@@ -729,7 +753,9 @@ def _write_into_template(path, template, spec):
             folder.find(W + "distance").text = "%.1f" % spec["distance"]
         if folder.find(W + "duration") is not None:
             folder.find(W + "duration").text = "%.1f" % spec["duration"]
-        for idx, (lon, lat, alt, spd, acts) in enumerate(spec["points"]):
+        for idx, pt_ in enumerate(spec["points"]):
+            lon, lat, alt, spd, acts = pt_[:5]
+            pitch = pt_[5] if len(pt_) > 5 and pt_[5] is not None else spec["pitch"]
             pm = _copy.deepcopy(pattern)
             kids = list(pm)
             olds_g = pm.findall(W + "actionGroup")
@@ -971,10 +997,11 @@ def write_google_earth(mission, path, to_wgs84, max_footprints=GE_MAX_FOOTPRINTS
         for p in by[fno]:
             lo, la = to_wgs84(p["x"], p["y"])
             pts.append('<Placemark><name>%d</name><styleUrl>#p%d</styleUrl><description>Photo %d, flight %d'
-                       '&lt;br&gt;%.7f, %.7f&lt;br&gt;%s above ground, GSD %.2f cm&lt;br&gt;Footprint %.0f x %.0f m'
+                       '&lt;br&gt;%.7f, %.7f&lt;br&gt;%s above ground, camera %.0f deg, GSD %.2f cm'
+                       '&lt;br&gt;Footprint %.0f x %.0f m'
                        '</description><Point><coordinates>%.8f,%.8f,0</coordinates></Point></Placemark>'
-                       % (p["n"], k, p["n"], fno, la, lo, T(units.fmt(p["agl_m"], hu, 0, True)), p["gsd_cm"],
-                          p["across_m"], p["along_m"], lo, la))
+                       % (p["n"], k, p["n"], fno, la, lo, T(units.fmt(p["agl_m"], hu, 0, True)),
+                          p.get("pitch_deg", -90.0), p["gsd_cm"], p["across_m"], p["along_m"], lo, la))
         ph.append('<Folder><name>Flight %d – %d photos</name>%s</Folder>' % (fno, len(by[fno]), "".join(pts)))
     trig = {"distance": "every %.1f m" % m.trigger_m, "timed": "camera timed shot",
             "stop": "stop & shoot"}.get(m.params.photo_trigger, "")
@@ -1022,11 +1049,12 @@ def write_csv(mission, path, to_wgs84, flight_index=None, **_):
     with open(path, "w", newline="", encoding="utf-8") as fh:
         wr = csv.writer(fh)
         wr.writerow(["flight", "seq", "kind", "latitude", "longitude", "alt_rel_m",
-                     "speed_ms", "photo_dist_m"])
-        for i, w in enumerate(_flight_wps(mission, flight_index)):
+                     "speed_ms", "photo_dist_m", "camera_pitch_deg"])
+        wps = _flight_wps(mission, flight_index)
+        for i, (w, pt) in enumerate(zip(wps, camera_pitches(mission, wps))):
             lon, lat = to_wgs84(w.x, w.y)
             wr.writerow([w.flight + 1, i, w.kind, "%.8f" % lat, "%.8f" % lon,
-                         "%.2f" % w.alt, "%.1f" % w.speed, "%.2f" % w.photo_dist])
+                         "%.2f" % w.alt, "%.1f" % w.speed, "%.2f" % w.photo_dist, "%.0f" % pt])
 
 
 # -------------------------------------------------------------- field brief

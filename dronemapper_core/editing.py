@@ -52,7 +52,7 @@ def waypoint_rows(mission):
         for i, w in enumerate(f.waypoints):
             rows.append({"flight": f.index + 1, "seq": i, "wp": i, "kind": w.kind,
                          "x": w.x, "y": w.y, "alt": round(w.alt, 1), "speed": round(w.speed, 1),
-                         "photo_m": round(w.photo_dist, 1)})
+                         "photo_m": round(w.photo_dist, 1), "gimbal": w.gimbal})
     return rows
 
 
@@ -228,7 +228,7 @@ def build_flights(mission, rows, tol_m=0.05):
                 w = Waypoint(x, y, _num(r.get("alt"), prev.alt), r.get("kind") or "added",
                              _num(r.get("speed"), prev.speed or mission.speed_ms),
                              max(0.0, _num(r.get("photo_m"), prev.photo_dist if prev.kind != "line_end" else 0.0)),
-                             prev.line_id, f.index)
+                             prev.line_id, f.index, gimbal=getattr(prev, "gimbal", None))
                 added += 1
             new.append(w)
         deleted = len(orig) - len(used)

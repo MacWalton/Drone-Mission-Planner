@@ -25,6 +25,9 @@ class MissionParams:
     heading_deg: Optional[float] = None   # None = automatic
     heading_mode: str = "auto"        # auto | manual | wind
     crosshatch: bool = False          # second grid at +90 deg (3D models)
+    oblique: bool = False             # 3D capture: oblique passes in both grid directions, camera tilted
+                                      # forward, lines flown both ways -> facades seen from 4 sides
+    oblique_pitch_deg: float = -45.0  # camera angle on the oblique passes (-90 = straight down)
     margin_m: float = 0.0             # extend coverage beyond boundary
     overshoot_m: float = 10.0         # run-in / run-out at line ends
     # ---- route / linear feature
@@ -81,6 +84,7 @@ class Waypoint:
     line_id: int = -1
     flight: int = 0
     shoot: bool = False        # stop-and-shoot photo position (exports only)
+    gimbal: Optional[float] = None   # camera pitch from here on (None = the mission's gimbal pitch)
 
 
 @dataclass
@@ -138,6 +142,7 @@ class Mission:
     edits: list = field(default_factory=list)      # changes made after planning (editing.apply_edits)
     planned_flights: list = None      # the flights as planned, kept once the mission is edited
     plan_warnings: list = None
+    passes: list = field(default_factory=list)     # 3D capture: [{label, heading_deg, pitch_deg, segments}]
 
     @property
     def waypoints(self):
@@ -236,8 +241,15 @@ class Mission:
                 self.conditions.wind_from_deg, self.conditions.temperature_c),
             "Photo trigger     : %s" % self.trigger_text(),
             "Photos (approx.)  : %d" % self.photos,
-            "Image coverage    : %.2f ha (extent of all photo footprints)" % (self.coverage["area_m2"] / 1e4),
+            "Image coverage    : %.2f ha (extent of %s)" % (self.coverage["area_m2"] / 1e4,
+                                                          "the straight-down photos" if self.passes and
+                                                          any(p_["pitch_deg"] > -80 for p_ in self.passes)
+                                                          else "all photo footprints"),
             "Survey legs       : %d" % len(self.lines),
+        ] + ([
+            "3D capture        : %s" % "; ".join("%s %.0f deg, camera %.0f deg" % (p_["label"], p_["heading_deg"],
+                                                                               p_["pitch_deg"]) for p_ in self.passes),
+        ] if self.passes else []) + [
             "Total flight time : %dh %02dm" % (h, m),
             "Flights/batteries : %d   Launch stations: %d" % (len(self.flights), len(self.stations)),
             "Usable endurance  : %.1f min per battery (after %.0f%% reserve)"
@@ -341,7 +353,7 @@ def _pick_speed(params, drone, model, height, heading, cam):
                             ">= %.1f m/s: use a faster shutter, lower overlap or fly higher."
                             % (v_cap, why, v_min))
             v_cap = v_min
-    speed = model.best_speed([heading] + ([heading + 90] if params.crosshatch else []),
+    speed = model.best_speed([heading] + ([heading + 90] if (params.crosshatch or params.oblique) else []),
                              max(v_cap, v_min), v_min)
     return speed, warnings
 
@@ -411,8 +423,39 @@ def _greedy_zone_order(zones, launch):
 
 
 class _Order(list):
-    """Ordered survey segments plus the launch station that owns each one."""
+    """Ordered survey segments plus the launch station that owns each one and the
+    pass (nadir / crosshatch / oblique) each one belongs to."""
     owners = None
+    passes = None
+
+
+def _concat_orders(parts):
+    """Join per-pass orders: fly pass 1 completely, then pass 2 ... (battery changes run across)."""
+    out, owners, passes = _Order(), [], []
+    for k, o in enumerate(parts):
+        out += o
+        owners += list(o.owners) if getattr(o, "owners", None) else [None] * len(o)
+        passes += [k] * len(o)
+    out.owners = owners if any(x is not None for x in owners) else None
+    out.passes = passes
+    return out
+
+
+def survey_passes(params, heading, height):
+    """[(heading, gimbal pitch, run-in/out, label)] flown over an area.
+    Oblique passes look forward along the lines; flying each line in both directions sees both sides,
+    and the two directions together see all four. Lines are extended so facades on the boundary are
+    seen from outside it."""
+    nadir = float(params.gimbal_pitch_deg)
+    out = [(heading, nadir, params.overshoot_m, "nadir")]
+    if params.crosshatch:
+        out.append((heading + 90.0, nadir, params.overshoot_m, "nadir crosshatch"))
+    if params.oblique:
+        op = max(-80.0, min(-20.0, float(params.oblique_pitch_deg)))
+        lead = height / math.tan(math.radians(abs(op)))
+        out.append((heading, op, params.overshoot_m + lead, "oblique"))
+        out.append((heading + 90.0, op, params.overshoot_m + lead, "oblique crosshatch"))
+    return out
 
 
 def _zone_order(zones, order, continuous=False):
@@ -617,24 +660,41 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
             heading = G.min_width_heading(rings)
         speed, w = _pick_speed(params, drone, model, height, heading, cam)
         warnings += w
-        groups = G.scan_segments(rings, heading, spacing, params.overshoot_m, params.margin_m)
-        cross = G.scan_segments(rings, heading + 90.0, spacing, params.overshoot_m,
-                                params.margin_m) if params.crosshatch else []
-        if len(launch) > 1:
-            zones = _make_zones(groups + cross, launch, trig, params.max_range_m)
-            greedy = _greedy_zone_order(zones, launch)
-            ordered = _zone_order(zones, greedy)
-            alt_orders.append(_zone_order(zones, greedy, continuous=True))
-            if 2 < len(greedy) <= 4:            # few stations: try every visiting order
-                import itertools
-                for perm in itertools.permutations(greedy):
-                    if list(perm) != greedy:
-                        alt_orders.append(_zone_order(zones, list(perm)))
-                        alt_orders.append(_zone_order(zones, list(perm), continuous=True))
+        passes = survey_passes(params, heading, height)
+        pass_lines = [G.scan_segments(rings, hd, spacing, ov, params.margin_m) for hd, _, ov, _ in passes]
+        if not params.oblique:             # nadir grid (+ crosshatch) planned as one block, as before
+            pass_groups = [[ln for pl in pass_lines for ln in pl]]
         else:
-            ordered = _order_segments(groups, launch[0])
-            if cross:
-                ordered += _order_segments(cross, ordered[-1][1] if ordered else launch[0])
+            pass_groups = pass_lines
+        if len(launch) > 1:
+            zones = [_make_zones(g_, launch, trig, params.max_range_m) for g_ in pass_groups]
+            greedy = [_greedy_zone_order(z_, launch) for z_ in zones]
+            ordered = _concat_orders([_zone_order(z_, g_) for z_, g_ in zip(zones, greedy)])
+            alt_orders.append(_concat_orders([_zone_order(z_, g_, continuous=True)
+                                              for z_, g_ in zip(zones, greedy)]))
+            if 2 < len(greedy[0]) <= 4:         # few stations: try every visiting order
+                import itertools
+                for perm in itertools.permutations(greedy[0]):
+                    if list(perm) != greedy[0]:
+                        orders = [[s_ for s_ in perm if s_ in g_] + [s_ for s_ in g_ if s_ not in perm]
+                                  for g_ in greedy]
+                        alt_orders.append(_concat_orders([_zone_order(z_, o_) for z_, o_ in zip(zones, orders)]))
+                        alt_orders.append(_concat_orders([_zone_order(z_, o_, continuous=True)
+                                                          for z_, o_ in zip(zones, orders)]))
+        else:
+            parts, pos = [], launch[0]
+            for g_ in pass_groups:
+                if not params.oblique and len(pass_lines) > 1:    # nadir + crosshatch
+                    seg = _order_segments(pass_lines[0], pos)
+                    seg += _order_segments(pass_lines[1], seg[-1][1] if seg else pos)
+                else:
+                    seg = _order_segments(g_, pos)
+                o_ = _Order(seg)
+                parts.append(o_)
+                pos = seg[-1][1] if seg else pos
+            ordered = _concat_orders(parts)
+        if not params.oblique:
+            ordered.passes = None          # one pitch for the whole mission
         seg_chain = [None] * len(ordered)
 
     if not ordered:
@@ -1118,6 +1178,16 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
         if score(f2) < score(flights):
             flights, w_build, ordered = f2, w2, alt
     warnings += w_build
+    pass_info = []
+    if params.mission_type != ROUTE and getattr(ordered, "passes", None):
+        pitch_of = [passes[k][1] for k in ordered.passes]
+        for f in flights:
+            for w in f.waypoints:
+                if 0 <= w.line_id < len(pitch_of) and w.kind != "transit":
+                    w.gimbal = pitch_of[w.line_id]
+        for k, (hd, pt, ov, label) in enumerate(passes):
+            pass_info.append({"label": label, "heading_deg": hd % 360.0, "pitch_deg": pt,
+                              "segments": sum(1 for x in ordered.passes if x == k)})
 
     # ---- warnings
     if obs:
@@ -1171,6 +1241,7 @@ def plan_mission(params: MissionParams, drone, conditions: Conditions,
                       stations=launch, centreline=centreline, chainage_offset=c_off,
                       sections=[(c_off + a, c_off + b) for a, b in sections])
     mission.rth_height_m, mission.battery_height_m = rth_h, batt_h
+    mission.passes = pass_info
     mission.obstacles = obs
     mission.min_agl_m = min_agl or None
     mission.ground = ground_elevation if use_dem else None
